@@ -3,8 +3,10 @@ package com.AARCNoa.zhiyou.utils.crash
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import com.AARCNoa.zhiyou.utils.WeLogger
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -22,13 +24,28 @@ object ExitReasonRecorder {
 
     private const val TAG = "ExitReasonRecorder"
 
-    private const val PREFS = "wcx_exit_reason"
+    private const val PREFS = "mm_exit_reason"
+    private const val LEGACY_PREFS = "wcx_exit_reason"
     private const val KEY_TIME = "time"
     private const val KEY_REASON = "reason"
     private const val KEY_DESC = "desc"
     private const val KEY_PROCESS = "process"
     private const val KEY_IMPORTANCE = "importance"
     private const val KEY_STATUS = "status"
+
+    /** 旧文件名 `wcx_exit_reason` 属于模块存在性痕迹，首次使用时改名为中性名并保留数据。 */
+    private fun prefsOf(context: Context): SharedPreferences {
+        runCatching {
+            val dir = File(context.applicationInfo.dataDir, "shared_prefs")
+            val legacy = File(dir, "$LEGACY_PREFS.xml")
+            if (!legacy.exists()) return@runCatching
+            val target = File(dir, "$PREFS.xml")
+            if (!target.exists()) legacy.renameTo(target)
+            legacy.delete()
+            File(dir, "$LEGACY_PREFS.xml.bak").delete()
+        }
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    }
 
     // ApplicationExitInfo 的 reason 常量（API 30 起固定）。这里用字面量，
     // 避免在类初始化阶段引用 API 30 才有的类成员。
@@ -100,7 +117,7 @@ object ExitReasonRecorder {
             }
             val info = picked ?: return
 
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            prefsOf(context).edit()
                 .putLong(KEY_TIME, info.timestamp)
                 .putInt(KEY_REASON, info.reason)
                 .putString(KEY_DESC, info.description.orEmpty().take(400))
@@ -184,7 +201,7 @@ object ExitReasonRecorder {
 
     private fun read(context: Context): ExitData? {
         return runCatching {
-            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val prefs = prefsOf(context)
             val time = prefs.getLong(KEY_TIME, 0L)
             if (time <= 0L) return null
             val reason = prefs.getInt(KEY_REASON, -1)

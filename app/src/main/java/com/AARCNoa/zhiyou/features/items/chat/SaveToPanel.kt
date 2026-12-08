@@ -179,7 +179,7 @@ object SaveToPanel : SwitchFeature(), WeChatMessageContextMenuApi.IMenuItemsProv
     }
 
     private fun saveSticker(message: MessageInfo, packId: String): Boolean {
-        // 直接拿解密后的字节入库, 不经过 Download/zhiyou 中转文件 ——
+        // 直接拿解密后的字节入库, 不经过 Download/wxastore 中转文件 ——
         // 中转文件带固定 .gif 名, 会把本来不是 GIF 的贴纸写成错误扩展名。
         val sticker = WeMessageApi.readStickerByMsgSvrId(message.serverId) ?: run {
             WeLogger.e(TAG, "decrypt sticker failed for svrId=${message.serverId}")

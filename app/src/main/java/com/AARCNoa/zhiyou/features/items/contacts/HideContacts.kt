@@ -146,21 +146,12 @@ object HideContacts : ClickableFeature(), IResolveDex, WeChatInputBarApi.IInputB
      * 2. 该面自己的开关开着。
      *
      * 默认值必须和 `HiddenContactSurfaces.kt` 里对应 Feature 的 `defaultEnabled` 一致，
-     * 否则会出现「诊断页显示开启、实际没生效」这种对不上的情况（禁止进入聊天/禁止查看资料
-     * 等按需项默认是关的）。
+     * 否则会出现「诊断页显示开启、实际没生效」这种对不上的情况。
+     * 新版本所有面都默认关闭；已有名单的旧版本用户由一次性迁移写回 true。
      */
     internal fun surfaceOn(surface: String): Boolean {
         if (!Preferences.hiddenContactsMasterEnabled) return false
-        val default = when (surface) {
-            SURFACE_BLOCK_CHAT,
-            SURFACE_BLOCK_PROFILE,
-            SURFACE_AUTO_REJECT_VOIP,
-            SURFACE_VIBRATE,
-            SURFACE_TEAM_SUMMARY,
-            -> false
-            else -> true
-        }
-        return WePrefs.getBoolOrDef(surface, default)
+        return WePrefs.getBoolOrDef(surface, false)
     }
 
     // One-time flag: older versions hid chats by writing parentRef='hidden_conv_parent'. Once we've

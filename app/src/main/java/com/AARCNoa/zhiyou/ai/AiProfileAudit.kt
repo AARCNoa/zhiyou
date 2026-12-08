@@ -85,7 +85,7 @@ object AiProfileAudit {
             } finally {
                 running.remove(wxId)
             }
-        }, "wcx-ai-audit").start()
+        }, "ai-audit").start()
         return true
     }
 

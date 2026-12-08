@@ -24,7 +24,7 @@ import kotlin.io.path.writeText
 
 object CrashLogsManager {
 
-    private val crashLogsDir: Path by lazy { KnownPaths.moduleData / CRASH_LOGS_DIR }
+    private val crashLogsDir: Path by lazy { KnownPaths.crashLogsDir }
 
     init {
         ensureCrashLogDirExists()
@@ -66,7 +66,10 @@ object CrashLogsManager {
         get() {
             ensureCrashLogDirExists()
             return crashLogsDir.listDirectoryEntries()
-                .filter { it.name.startsWith(CRASH_LOGS_PREFIX) && it.name.endsWith(CRASH_LOG_SUFFIX) }
+                .filter { path ->
+                    path.name.endsWith(CRASH_LOG_SUFFIX) &&
+                        CRASH_LOG_PREFIXES.any { path.name.startsWith(it) }
+                }
                 .sortedByDescending { it.getLastModifiedTime() }
         }
 
@@ -214,11 +217,9 @@ object CrashLogsManager {
 
     private const val TAG = "CrashLogsManager"
 
-    private const val CRASH_LOGS_DIR = "crashes"
-
-    // Unified with the run-log naming style (logs/wcx-*.log): "wcx-crash-" prefix plus a
-    // dash-separated timestamp precise to the millisecond so multiple crashes per second stay unique.
-    private const val CRASH_LOGS_PREFIX = "wcx-crash-"
+    // 与运行日志一样不带模块品牌；旧版 "wcx-crash-" 和更早的 "crash_" 命名仍可被识别。
+    private const val CRASH_LOGS_PREFIX = "crash-"
+    private val CRASH_LOG_PREFIXES = listOf(CRASH_LOGS_PREFIX, "crash_", "wcx-crash-")
     private const val CRASH_LOG_SUFFIX = ".log"
     private const val PENDING_CRASH_FLAG = "pending_crash.flag"
     private const val PENDING_JAVA_CRASH_FLAG = "pending_java_crash.flag"

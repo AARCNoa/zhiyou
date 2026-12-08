@@ -2,7 +2,7 @@ package com.AARCNoa.zhiyou.features.items.debug
 
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
+import com.AARCNoa.zhiyou.ui.content.TextField
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,19 +35,19 @@ object SendPacket : ClickableFeature() {
                 text = {
                     DefaultColumn {
                         TextField(
-                            uri, onValueChange = { uri = it },
+                            value = uri, onValueChange = { uri = it },
                             label = { Text("CGI 路径 (str)") })
                         TextField(
-                            cmdIdStr, onValueChange = { cmdIdStr = it },
+                            value = cmdIdStr, onValueChange = { cmdIdStr = it },
                             label = { Text("cmdId (int)") })
                         TextField(
-                            funcIdStr, onValueChange = { funcIdStr = it },
+                            value = funcIdStr, onValueChange = { funcIdStr = it },
                             label = { Text("funcId (int)") })
                         TextField(
-                            routeIdStr, onValueChange = { routeIdStr = it },
+                            value = routeIdStr, onValueChange = { routeIdStr = it },
                             label = { Text("routeId (int)") })
                         TextField(
-                            jsonPayloadStr,
+                            value = jsonPayloadStr,
                             onValueChange = { jsonPayloadStr = it },
                             label = { Text("JSON 载荷 (str)") })
                     }

@@ -20,16 +20,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
+import com.AARCNoa.zhiyou.ui.content.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.AARCNoa.zhiyou.ui.content.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -365,7 +364,7 @@ private fun ManualCoordinateDialog(
     var latError by remember { mutableStateOf(false) }
     var lngError by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    DialogWindow(
         onDismissRequest = onDismiss,
         title = { Text("手动输入坐标") },
         text = {

@@ -96,7 +96,7 @@ internal fun exportConfig(context: Context) {
                 withContext(Dispatchers.Main) { finish() }
             }
         }
-        exportLauncher.launch("wcx_prefs_backup.json")
+        exportLauncher.launch("prefs_backup.json")
     }
 }
 

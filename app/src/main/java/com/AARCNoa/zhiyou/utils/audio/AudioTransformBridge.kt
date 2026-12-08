@@ -450,7 +450,7 @@ open class AudioTransformBridge(
                     )
                 )
             }
-        }, "WCX-Audio-Transform").start()
+        }, "audio-transform").start()
     }
 
     private fun validPath(path: String?): String? {

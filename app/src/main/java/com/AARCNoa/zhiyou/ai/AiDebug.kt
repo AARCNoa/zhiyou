@@ -3,11 +3,12 @@ package com.AARCNoa.zhiyou.ai
 import com.AARCNoa.zhiyou.BuildConfig
 import com.AARCNoa.zhiyou.features.ai.AiConfig
 import com.AARCNoa.zhiyou.utils.WeLogger
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import kotlinx.serialization.json.JsonArray
 
 /**
  * debug 面板的数据源：把「实际发给模型的提示词」落一份到
- * `/sdcard/Download/知友AI/prompts/`。
+ * `/sdcard/Download/wxastore/prompts/`（旧 `Download/知友AI` 启动时自动合并并删除）。
  *
  * 只读文件不依赖任何跨进程通道：微信进程自己能写 Download 下自己创建的文件
  * （别的进程写在公开目录的文件读不到，自己写的可以）。debug 专用。
@@ -41,10 +42,7 @@ object AiDebug {
     ): String? {
         if (!BuildConfig.DEBUG) return null
         return runCatching {
-            val root = java.io.File(
-                android.os.Environment.getExternalStorageDirectory(),
-                "Download/知友AI/prompts",
-            )
+            val root = KnownPaths.downloads.resolve("prompts").toFile()
             if (!root.isDirectory && !root.mkdirs()) return null
             val stamp = java.text.SimpleDateFormat("MMdd-HHmmss", java.util.Locale.US)
                 .format(java.util.Date())

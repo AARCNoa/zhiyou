@@ -12,14 +12,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularWavyProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
+import com.AARCNoa.zhiyou.ui.content.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -29,7 +28,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.ujhhgtg.reflekt.reflekt
@@ -42,6 +40,7 @@ import com.AARCNoa.zhiyou.features.core.ClickableFeature
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.ui.content.AlertDialogContent
 import com.AARCNoa.zhiyou.ui.content.Button
+import com.AARCNoa.zhiyou.ui.content.DialogWindow
 import com.AARCNoa.zhiyou.ui.content.IconButton
 import com.AARCNoa.zhiyou.ui.content.TextButton
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
@@ -431,24 +430,15 @@ object FeatureFlagManager : ClickableFeature(), IResolveDex {
                 }
         }
 
-        AlertDialog(
+        DialogWindow(
             onDismissRequest = onDismiss,
-            title = {
-                Text(
-                    text = className.substringAfterLast('.'),
-                    style = MaterialTheme.typography.titleMedium
-                )
-            },
+            title = { Text(className.substringAfterLast('.')) },
             text = {
                 val runtimeKey = if (internalName.isNotEmpty() && typeName.isNotEmpty()) {
                     "${internalName}_${typeName}"
                 } else null
 
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.large)
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     CopyInfoItem("复制完整类名", className)
                     CopyInfoItem("复制功能内部名称", internalName)
                     CopyInfoItem("复制功能简介", description)
@@ -513,7 +503,7 @@ object FeatureFlagManager : ClickableFeature(), IResolveDex {
         var type by remember { mutableStateOf(existingOverride?.internalType ?: defaultTypeChar) }
         var rawValue by remember { mutableStateOf(existingOverride?.rawValue ?: "") }
 
-        AlertDialog(
+        DialogWindow(
             onDismissRequest = onDismiss,
             title = { Text("设置覆盖值") },
             text = {

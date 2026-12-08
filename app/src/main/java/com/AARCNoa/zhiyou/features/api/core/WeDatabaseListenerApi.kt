@@ -34,12 +34,23 @@ object WeDatabaseListenerApi : ApiFeature() {
         fun allowInsert(table: String, values: ContentValues): Boolean
     }
 
+    /** 删除过滤器：返回 false 表示阻止本次删除（result 置为 0）。 */
+    fun interface IDeleteFilter {
+        fun allowDelete(
+            table: String,
+            whereClause: String?,
+            whereArgs: Array<String>?,
+            database: Any?,
+        ): Boolean
+    }
+
     private const val TAG = "WeDatabaseListenerApi"
 
     private val insertListeners = CopyOnWriteArrayList<IInsertListener>()
     private val updateListeners = CopyOnWriteArrayList<IUpdateListener>()
     private val queryListeners = CopyOnWriteArrayList<IQueryListener>()
     private val insertFilters = CopyOnWriteArrayList<IInsertFilter>()
+    private val deleteFilters = CopyOnWriteArrayList<IDeleteFilter>()
 
     /**
      * 最近一次 `insertWithOnConflict` 的数据库实例（insert hook 时捕获）。
@@ -62,6 +73,10 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.add(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.add(listener)
+            WeLogger.i(TAG, "delete filter registered: ${listener.javaClass.simpleName}")
+        }
     }
 
     fun removeListener(listener: Any) {
@@ -77,6 +92,9 @@ object WeDatabaseListenerApi : ApiFeature() {
         if (listener is IInsertFilter) {
             insertFilters.remove(listener)
         }
+        if (listener is IDeleteFilter) {
+            deleteFilters.remove(listener)
+        }
     }
 
     override fun onEnable() {
@@ -84,6 +102,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         // （否则所有依赖 IQueryListener 的功能——如隐藏联系人的通讯录/标签/搜索过滤——会一并失效）
         runCatching { hookDatabaseInsert() }.onFailure { WeLogger.e(TAG, "hookDatabaseInsert failed", it) }
         runCatching { hookDatabaseUpdate() }.onFailure { WeLogger.e(TAG, "hookDatabaseUpdate failed", it) }
+        runCatching { hookDatabaseDelete() }.onFailure { WeLogger.e(TAG, "hookDatabaseDelete failed", it) }
         runCatching { hookDatabaseQuery() }.onFailure { WeLogger.e(TAG, "hookDatabaseQuery failed", it) }
     }
 
@@ -91,6 +110,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         insertListeners.clear()
         updateListeners.clear()
         insertFilters.clear()
+        deleteFilters.clear()
         queryListeners.clear()
     }
 
@@ -192,11 +212,23 @@ object WeDatabaseListenerApi : ApiFeature() {
             }
             updateMethod.hookBefore {
                     try {
-                        if (updateListeners.isEmpty()) return@hookBefore
-
                         val table = args[0] as String
                         val values = args[1] as ContentValues
                         val whereClause = args[2] as String?
+
+                        val sourceType = values.getAsInteger("sourceType")
+                        if (table.equals("SnsInfo", ignoreCase = true) &&
+                            (sourceType == null || sourceType == 0)
+                        ) {
+                            WeLogger.d(
+                                TAG,
+                                "update SnsInfo where=$whereClause keys=${values.keySet()} " +
+                                    "type=${values.get("type")} sourceType=${values.get("sourceType")} " +
+                                    "userName=${values.get("userName")} snsId=${values.get("snsId")} " +
+                                    "localId=${values.get("localId")}",
+                            )
+                        }
+                        if (updateListeners.isEmpty()) return@hookBefore
 
                         @Suppress("UNCHECKED_CAST")
                         val whereArgs = args[3] as Array<String>?
@@ -209,6 +241,55 @@ object WeDatabaseListenerApi : ApiFeature() {
                         WeLogger.e(TAG, "update dispatch failed", e)
                     }
                 }
+        }
+    }
+
+    // ==================== Delete Hook ====================
+
+    /**
+     * 删除过滤：朋友圈防撤回需要拦截“他人动态被直接 DELETE 删行”。
+     * 两套 wcdb 类都试；delete 返回 int，阻止时 result=0。
+     */
+    private fun hookDatabaseDelete() {
+        listOf(
+            "com.tencent.wcdb.compat.SQLiteDatabase", "com.tencent.wcdb.database.SQLiteDatabase"
+        ).forEach { className ->
+            val deleteMethod = runCatching {
+                className.toClass().reflekt()
+                    .firstMethodOrNull {
+                        name = "delete"
+                        parameters(String::class, String::class, Array<String>::class)
+                    }
+            }.getOrNull()
+            if (deleteMethod == null) {
+                WeLogger.w(TAG, "delete 未解析（$className），该库删除监听不可用")
+                return@forEach
+            }
+            deleteMethod.hookBefore {
+                try {
+                    val table = args[0] as? String ?: return@hookBefore
+                    val whereClause = args[1] as? String
+                    @Suppress("UNCHECKED_CAST")
+                    val whereArgs = args[2] as? Array<String>
+
+                    if (table.equals("SnsInfo", ignoreCase = true)) {
+                        WeLogger.d(TAG, "delete SnsInfo where=$whereClause args=${whereArgs?.joinToString()}")
+                    }
+                    if (deleteFilters.isEmpty()) return@hookBefore
+                    if (deleteFilters.any { !it.allowDelete(table, whereClause, whereArgs, thisObject) }) {
+                        // delete 返回受影响行数；返回 0 等价于“这一行没删”。
+                        if (method is java.lang.reflect.Method &&
+                            (method as java.lang.reflect.Method).returnType == Int::class.javaPrimitiveType
+                        ) {
+                            result = 0
+                        }
+                        WeLogger.d(TAG, "delete blocked by filter: table=$table where=$whereClause")
+                    }
+                } catch (e: Throwable) {
+                    WeLogger.e(TAG, "Delete filter dispatch failed", e)
+                }
+            }
+            WeLogger.i(TAG, "hooked delete on $className")
         }
     }
 

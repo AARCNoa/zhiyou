@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.AARCNoa.zhiyou.activity.settings.ai.AiAddFriendSheet
 import com.AARCNoa.zhiyou.activity.settings.ai.AiPager
+import com.AARCNoa.zhiyou.features.core.OverlayFeature
 import com.AARCNoa.zhiyou.ui.content.FloatingBottomBar
 import com.AARCNoa.zhiyou.ui.content.FloatingBottomBarDefaults
 import com.AARCNoa.zhiyou.ui.content.FloatingBottomBarItem
@@ -224,6 +226,9 @@ private fun MainPagerScreen(
     // 开关的即时状态：主页搜索列表与半屏清单共用一份。放在这一层而不是文件级全局，
     // Activity 重建时随之丢弃，不会把上一轮的临时值带进新实例。
     val switchStates = remember { mutableStateMapOf<String, Boolean>() }
+    // 覆盖层类配置界面（目前只有定时消息）挂在这一层：功能行在 LazyColumn 里，
+    // 键盘一弹行可能被回收，弹窗挂在行上会跟着消失。
+    var featureOverlay by remember { mutableStateOf<OverlayFeature?>(null) }
     val context = LocalContext.current
     val isDragged by pagerState.interactionSource.collectIsDraggedAsState()
     val scope = rememberCoroutineScope()
@@ -253,6 +258,11 @@ private fun MainPagerScreen(
             .fillMaxSize()
             .background(WxPalette.pageBackground()),
     ) {
+        // 挂在 pager 外面：见 [featureOverlay]。
+        featureOverlay?.let { feature ->
+            key(feature) { feature.Overlay { featureOverlay = null } }
+        }
+        CompositionLocalProvider(LocalFeatureOverlayHost provides { featureOverlay = it }) {
         HorizontalPager(
             state = pagerState,
             modifier = Modifier
@@ -362,6 +372,7 @@ private fun MainPagerScreen(
                     aiRefresh++
                 },
             )
+        }
         }
     }
 }

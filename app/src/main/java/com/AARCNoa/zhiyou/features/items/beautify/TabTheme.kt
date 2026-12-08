@@ -20,10 +20,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import com.AARCNoa.zhiyou.ui.content.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -91,7 +91,7 @@ import kotlin.io.path.writeText
 object TabTheme : ClickableFeature() {
 
     private const val TAG = "TabTheme"
-    private const val OVERLAY_TAG_PREFIX = "wcx_tab_theme_"
+    private const val OVERLAY_TAG_PREFIX = "tab_theme_"
 
     /** Tab 索引 -> 背景 ImageView（挂在各 Tab 页容器里）。 */
     private val bgImages = HashMap<Int, ImageView>()
@@ -812,7 +812,7 @@ object TabTheme : ClickableFeature() {
                 return
             }
 
-            val exportDir = KnownPaths.downloads / "wcx_themes"
+            val exportDir = KnownPaths.downloads / "themes"
             exportDir.createDirsSafe()
             val zipFile = exportDir / "$name.wcxtheme"
 

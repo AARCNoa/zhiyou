@@ -161,7 +161,7 @@ object ShowFriendAddedTime : SwitchFeature(), WeContactHeaderApi.Provider {
                 WeLogger.w(TAG, "rcontact schema unavailable")
                 return null
             }
-            WeLogger.i(TAG, "rcontact columns: $columns")
+            WeLogger.d(TAG, "rcontact columns: $columns")
 
             val normalized = columns.associateBy { it.replace("_", "").lowercase() }
             timeColumn = normalized["createtime"]

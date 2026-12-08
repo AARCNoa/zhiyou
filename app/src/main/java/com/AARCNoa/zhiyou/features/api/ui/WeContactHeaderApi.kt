@@ -33,7 +33,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 object WeContactHeaderApi : ApiFeature(), IResolveDex {
 
     private const val TAG = "WeContactHeaderApi"
-    private const val ROW_TAG = "wcx_contact_header_row"
+    private const val ROW_TAG = "contact_header_row"
 
     fun interface Provider {
         /** 返回 null 表示这个资料页不需要额外一行。 */

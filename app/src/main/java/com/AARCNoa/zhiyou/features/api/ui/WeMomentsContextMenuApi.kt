@@ -54,13 +54,35 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
         val source: Any? = null
     )
 
-    private val methodOnCreateMenu by dexMethod {
+    /**
+     * 旧锚点：8.0.80 已删除 `onMMCreateContextMenu error`，只能作为老版本兜底。
+     * 必须 allowFailure，否则 8.0.80 上解析失败会让整个 API Feature 启动失败。
+     */
+    private val methodOnCreateMenu by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.ui.listener")
         matcher {
             usingStrings("onMMCreateContextMenu error")
         }
     }
-    private val methodOnItemSelected by dexMethod {
+
+    /**
+     * 8.0.80 新锚点：`onCreateContextMenu(ContextMenu, View, ContextMenuInfo)`，
+     * 监听器类里带 `MicroMsg.TimelineOnCreateContextMenuListener` 日志串。
+     * 主页信息流和 Improve 信息流可能各有一份实现，allowMultiple 全部挂上。
+     */
+    private val methodOnCreateContextMenu by dexMethod(allowFailure = true, allowMultiple = true) {
+        matcher {
+            name = "onCreateContextMenu"
+            paramTypes(
+                "android.view.ContextMenu",
+                "android.view.View",
+                "android.view.ContextMenu\$ContextMenuInfo",
+            )
+            usingStrings("MicroMsg.TimelineOnCreateContextMenuListener")
+        }
+    }
+
+    private val methodOnItemSelected by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.ui.listener")
         matcher {
             usingStrings(
@@ -112,10 +134,11 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             )
         }
     }
-    private val methodSnsInfoStorage by dexMethod {
+    private val methodSnsInfoStorage by dexMethod(allowFailure = true) {
         matcher {
             paramCount(1)
-            paramTypes("java.lang.String")
+            // 8.0.80/3200 的 SnsInfoStorage 被混淆为 f2，getByLocalId 实际签名是 (I)SnsInfo。
+            paramTypes("int")
             usingStrings(
                 "getByLocalId",
                 "com.tencent.mm.plugin.sns.storage.SnsInfoStorage"
@@ -123,11 +146,11 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             returnType("com.tencent.mm.plugin.sns.storage.SnsInfo")
         }
     }
-    private val methodGetSnsInfoStorage by dexMethod {
+    private val methodGetSnsInfoStorage by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.model")
         matcher {
             modifiers = Modifier.STATIC
-            returnType(methodSnsInfoStorage.method.declaringClass)
+            // 8.0.80 的存储类被混淆（f2），不要按未混淆类名匹配。
             paramCount(0)
             usingStrings(
                 "com.tencent.mm.plugin.sns.model.SnsCore",
@@ -137,17 +160,43 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
     }
 
     override fun onEnable() {
-        methodOnCreateMenu.method.hookAfter {
-            handleCreateMenu(this)
-        }
+        hookCreateMenuAnchors()
 
-        methodOnItemSelected.method.hookAfter {
+        methodOnItemSelected.hookAfter {
             handleSelectMenu(this)
         }
 
         hookOptionalImproveSelect(methodImproveOnItemSelectedRegister2, "register2")
         hookOptionalImproveSelect(methodImproveOnItemSelectedRegister3, "register3")
         hookOptionalImproveSelect(methodImproveMultiPhotoOnItemSelected, "multiPhoto")
+    }
+
+    /**
+     * 菜单创建锚点：新锚点优先，旧锚点兜底。
+     *
+     * 两个锚点都可能不存在（不同微信版本），失败只记日志，绝不让整个 API Feature 启动失败。
+     * 新锚点可能命中主页/Improve 多份实现，candidateMethods() 全部挂上。
+     */
+    private fun hookCreateMenuAnchors() {
+        runCatching {
+            if (!methodOnCreateContextMenu.isPlaceholder) {
+                val methods = methodOnCreateContextMenu.candidateMethods()
+                    .ifEmpty { listOf(methodOnCreateContextMenu.method) }
+                methods.forEach { method ->
+                    method.hookAfter { handleCreateMenu(this) }
+                }
+                WeLogger.i(TAG, "hooked TimelineOnCreateContextMenu anchor, methods=${methods.size}")
+            } else {
+                WeLogger.w(TAG, "TimelineOnCreateContextMenu anchor unavailable")
+            }
+        }.onFailure {
+            WeLogger.w(TAG, "hook TimelineOnCreateContextMenu failed", it)
+        }
+
+        // 老版本兜底：DexMethodDelegate.hookAfter 会自动跳过占位符。
+        methodOnCreateMenu.hookAfter {
+            handleCreateMenu(this)
+        }
     }
 
     private fun hookOptionalImproveSelect(target: DexMethodDelegate, label: String) {
@@ -192,6 +241,8 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
 
         for (item in menuItems.snapshot()) {
             try {
+                // 新旧锚点可能同时命中同一个菜单：已经加过就不再重复加。
+                if (menu.findItem(item.id) != null) continue
                 if (!item.shouldShow(resolved, item.id)) continue
                 menu.reflekt()
                     .firstMethod {
@@ -444,9 +495,10 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
 
     private fun getSnsInfoByLocalId(localId: String): Any? {
         if (localId.isBlank()) return null
+        val rowId = localId.toIntOrNull() ?: return null
         return runCatching {
             val storage = methodGetSnsInfoStorage.method.invoke(null)
-            methodSnsInfoStorage.method.invoke(storage, localId)
+            methodSnsInfoStorage.method.invoke(storage, rowId)
         }.getOrElse { error ->
             WeLogger.e(TAG, "failed to get Moments snsInfo by localId=$localId", error)
             null

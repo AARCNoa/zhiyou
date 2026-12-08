@@ -27,6 +27,7 @@
 少数功能需要展开，单独成页：
 
 - [临时通话](features/voip/temporary-call.md) · [防撤回](features/chat/anti-message-recall.md)
+- [对话分组](features/chat/conversation-grouping.md) · [虚拟视频通话](features/voip/virtual-video-call.md)
 - [朋友圈帮我评论](features/ai/moments-comment.md) · [总览](features/ai/overview.md)
 - [应用内更新](features/system/app-update.md) · [隐藏模块应用](features/system/hide-module-from-app-list.md)
 - [跳过启动页面](features/miniapps/skip-splash.md) · [恢复旧版公众号列表](features/official_accounts/use-legacy-official-accounts-view.md)

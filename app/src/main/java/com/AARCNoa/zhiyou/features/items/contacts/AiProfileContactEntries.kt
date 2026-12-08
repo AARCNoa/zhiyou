@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.sp
 import com.AARCNoa.zhiyou.ai.AiProfile
 import com.AARCNoa.zhiyou.ai.AiProfileState
 import com.AARCNoa.zhiyou.ai.AiProfileStore
+import com.AARCNoa.zhiyou.features.ai.AiConfig
 import com.AARCNoa.zhiyou.features.api.ui.WeContactPrefsScreenApi
 import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.Feature
@@ -45,8 +46,8 @@ import com.AARCNoa.zhiyou.utils.android.showToast
 )
 object AiProfileContactEntries : ApiFeature(), WeContactPrefsScreenApi.IContactInfoProvider {
 
-    private const val KEY_TAGS = "wcx_ai_tags"
-    private const val KEY_MEMORIES = "wcx_ai_memories"
+    private const val KEY_TAGS = "ai_tags"
+    private const val KEY_MEMORIES = "ai_memories"
 
     override fun onEnable() {
         WeContactPrefsScreenApi.addProvider(this)
@@ -57,6 +58,8 @@ object AiProfileContactEntries : ApiFeature(), WeContactPrefsScreenApi.IContactI
     }
 
     override fun getContactInfoItem(activity: Activity): List<WeContactPrefsScreenApi.PreferenceItem> {
+        // AI 页设置里可关闭：关闭后资料页不再注入「AI 标签 / AI 记忆」。
+        if (!AiConfig.isContactEntryEnabled) return emptyList()
         val wxId = activity.currentWxId?.takeIf { !it.isGroupChatWxId } ?: return emptyList()
         val profile = AiProfileStore.readProfile(wxId) ?: return emptyList()
         if (profile.state != AiProfileState.READY) return emptyList()

@@ -29,7 +29,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -524,7 +524,7 @@ object AntiMessageRecall : ClickableFeature(), WeXmlParserApi.IAfterParseListene
                 is Boolean -> { values.put(key, v); restored++ }
             }
         }
-        WeLogger.i(TAG, "restoreRow: restored $restored columns from snapshot")
+        WeLogger.d(TAG, "restoreRow: restored $restored columns from snapshot")
         logMediaAvailability(raw)
     }
 

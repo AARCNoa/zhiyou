@@ -29,7 +29,7 @@ app/build/outputs/apk/legacy/release/app-legacy-arm64-v8a-release-unsigned.apk
 
 ## 版本与发布
 
-- `versionCode` / `versionName` 在 `app/build.gradle.kts` **手工维护**（当前 `3` / `"1.2"`），
+- `versionCode` / `versionName` 在 `app/build.gradle.kts` **手工维护**（当前 `4` / `"1.3"`），
   发版只改这两行，`versionCode` 只能加不能减。
 - 应用内更新读仓库根的 `update.json`：**每次发版必须同步它的 `versionCode` 与下载地址**，
   否则客户端收不到提示。发版时按顺序改三处：`build.gradle.kts` 的版本号 → `update.json` 的

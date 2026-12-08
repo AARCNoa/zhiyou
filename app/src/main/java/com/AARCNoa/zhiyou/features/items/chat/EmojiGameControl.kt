@@ -15,13 +15,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.content.TextButton
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -420,7 +420,7 @@ object EmojiGameControl : ClickableFeature(), IResolveDex {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             options.forEachIndexed { index, label ->
-                                FilledTonalButton(
+                                TextButton(
                                     onClick = {
                                         if (isDice) valDice = index else valMorra = index
                                         onSend(true, "")

@@ -60,9 +60,10 @@ object HideContactsNotifications : ApiFeature(), IResolveDex {
 
     private const val TAG = "HideContactsNotifications"
 
-    private const val CHANNEL_ID_TEAM = "wcx_team_summary"
+    private const val CHANNEL_ID_TEAM = "team_summary"
+    private const val LEGACY_CHANNEL_ID_TEAM = "wcx_team_summary"
     private const val NOTIFY_ID_TEAM = 20251024
-    private const val KEY_TEAM_PENDING = "wcx_team_pending"
+    private const val KEY_TEAM_PENDING = "team_pending"
 
     /**
      * `com.tencent.mm.booter.notification.x.d(x self, String talker, String content, int msgType,
@@ -178,6 +179,8 @@ object HideContactsNotifications : ApiFeature(), IResolveDex {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O
                 && nm.getNotificationChannel(CHANNEL_ID_TEAM) == null
             ) {
+                // 旧通道 ID 带模块品牌，升级时一并删掉，避免系统设置里残留。
+                runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID_TEAM) }
                 nm.createNotificationChannel(
                     android.app.NotificationChannel(
                         CHANNEL_ID_TEAM,

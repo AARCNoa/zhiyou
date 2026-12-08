@@ -114,7 +114,11 @@ object JavaCrashHandler : Thread.UncaughtExceptionHandler {
         if (!involvesModule) return false
         val name = thread.name
         return thread.isDaemon ||
-            name.startsWith("WCX") ||
+            name.startsWith("overview-source") ||
+            name.startsWith("exit-reason") ||
+            name.startsWith("audio-transform") ||
+            name.startsWith("mark-all-read") ||
+            name.startsWith("ai-") ||
             name.startsWith("Hchat") ||
             name.startsWith("hchat") ||
             name.startsWith("WeKit") ||

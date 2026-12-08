@@ -118,6 +118,10 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
     }
     private const val TAG = "WeSettingsInjector"
 
+    /** 注入是一次性的：DexKit 补适配完成后会再调一次，重复安装会在设置列表里加两份。 */
+    private var legacyInjectionInstalled = false
+    private var modernInjectionInstalled = false
+
     private const val PREFS_KEY = "wekit_settings_entry"
     private const val PREFS_TITLE = "${BuildConfig.BRAND} 设置"
     private const val PREFERENCE_CLASS_NAME = "com.tencent.mm.ui.base.preference.Preference"
@@ -222,9 +226,16 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
     }
 
     private fun injectLegacy() {
+        if (legacyInjectionInstalled) return
         val clsSettingsUi = "${PackageNames.WECHAT}.plugin.setting.ui.setting.SettingsUI"
             .toClassOrNull() ?: run {
             WeLogger.d(TAG, "legacy settings class not found, skipping（8.0.76+ 走新注入路径，属预期）")
+            return
+        }
+        // 旧版设置页的 4 个方法锚点未解析时不装：hook 里 invoke 占位符会每次打开设置都报错。
+        val legacyDelegates = listOf(methodSetKey, methodSetTitle, methodGetKey, methodAddPref)
+        if (legacyDelegates.any { it.isPlaceholder }) {
+            WeLogger.d(TAG, "legacy settings 锚点未解析，本轮跳过注入")
             return
         }
 
@@ -278,6 +289,7 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
                     WeLogger.e(TAG, "onPreferenceTreeClick hook 异常", e)
                 }
             }
+        legacyInjectionInstalled = true
     }
 
     private lateinit var mGetPageGroupItemClass: String
@@ -329,6 +341,7 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
     }
 
     private fun injectModern() {
+        if (modernInjectionInstalled) return
         "${PackageNames.WECHAT}.plugin.setting.ui.setting_new.settings.SettingGroupMain".toClassOrNull()
             ?: run {
                 WeLogger.w(TAG, "modern settings class not found, skipping")
@@ -379,6 +392,29 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
             }
         }
         settingsManager.install()
+        modernInjectionInstalled = true
+        WeLogger.i(TAG, "modern settings 入口已注入")
+    }
+
+    /**
+     * DexKit 后台补适配完成后重试注入。
+     *
+     * 首次安装时 `onEnable()` 跑在缓存全空的那一轮：`injectModern()` 因为 8 个锚点还是
+     * 占位符直接跳过。`FeaturesLoader` 不会再次 `startup()` 本功能（避免重复挂 LauncherUI
+     * 的 hook），于是设置入口要等下一次微信冷启动才出现。这里只重跑注入本身，两个
+     * `*InjectionInstalled` 保证重复调用不会在设置列表里加第二份。
+     */
+    fun retryInjectionAfterDexResolved() {
+        if (!isActive) return
+        runCatching { injectLegacy() }
+            .onFailure { WeLogger.w(TAG, "补注入 legacy settings 失败", it) }
+        runCatching { injectModern() }
+            .onFailure { WeLogger.w(TAG, "补注入 modern settings 失败", it) }
+        if (legacyInjectionInstalled || modernInjectionInstalled) {
+            WeLogger.i(TAG, "DexKit 适配完成，已补注入设置入口")
+        } else {
+            WeLogger.w(TAG, "DexKit 适配完成，但设置入口仍未注入（锚点可能仍有缺失）")
+        }
     }
 
     private fun hookLauncherUi() {
@@ -387,8 +423,7 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
                 .hookBefore {
                     try {
                         val activity = thisObject as Activity
-                        val intent = activity.intent ?: return@hookBefore
-                        intent.getStringExtra(BuildConfig.TAG) ?: return@hookBefore
+                        if (!consumeOpenRequest(activity)) return@hookBefore
                         // wait for resources & theme to init
                         Handler(Looper.getMainLooper()).postDelayed({
                             openSettingsDialog(activity)
@@ -402,14 +437,42 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
                 .hookBefore {
                     try {
                         val activity = thisObject as Activity
-                        val intent = activity.intent ?: return@hookBefore
-                        intent.getStringExtra(BuildConfig.TAG) ?: return@hookBefore
+                        // onNewIntent 的新 Intent 在 args[0]，此时 activity.intent 可能还是旧的。
+                        val incoming = args.getOrNull(0) as? Intent
+                        if (!consumeOpenRequest(incoming ?: activity.intent)) return@hookBefore
+                        if (incoming != null) activity.intent = incoming
                         openSettingsDialog(activity)
                     } catch (e: Throwable) {
                         WeLogger.e(TAG, "hookLauncherUi onNewIntent 异常", e)
                     }
                 }
+
+            // 兜底：模块在 LauncherUI 已经创建之后才加载（热重载/框架延迟）时，onCreate 里
+            // 读不到启动标记。onResume 再补一次；标记读完即删，避免每次回首页重复打开设置。
+            firstMethod { name = "onResume" }
+                .hookAfter {
+                    try {
+                        val activity = thisObject as Activity
+                        if (!consumeOpenRequest(activity)) return@hookAfter
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            openSettingsDialog(activity)
+                        }, 300)
+                    } catch (e: Throwable) {
+                        WeLogger.e(TAG, "hookLauncherUi onResume 异常", e)
+                    }
+                }
         }
+    }
+
+    /** 读取并消费「打开模块设置」的启动标记；重复投递不会反复拉起设置页。 */
+    private fun consumeOpenRequest(activity: Activity): Boolean =
+        consumeOpenRequest(activity.intent)
+
+    private fun consumeOpenRequest(intent: Intent?): Boolean {
+        intent ?: return false
+        if (intent.getStringExtra(BuildConfig.TAG) == null) return false
+        intent.removeExtra(BuildConfig.TAG)
+        return true
     }
 
     @Suppress("NOTHING_TO_INLINE")

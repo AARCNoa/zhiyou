@@ -7,9 +7,10 @@ import com.AARCNoa.zhiyou.features.items.miniapps.ErudaConsole
 import com.AARCNoa.zhiyou.features.items.miniapps.SkipRewardedAds
 import com.AARCNoa.zhiyou.features.items.miniapps.SkipSplash
 import com.AARCNoa.zhiyou.features.items.payment.FingerprintPay
+import com.AARCNoa.zhiyou.features.items.system.RiskScannerRootSpoof
 
 /**
- * 非主进程（push / appbrand）需要启动的功能白名单。
+ * 非主进程（push / appbrand / hotpot）需要启动的功能白名单。
  *
  * 为什么要有这个文件：[FeaturesProvider.ALL_HOOK_ITEMS] 一被读取就会实例化全部功能对象。
  * 实测 push 进程因此从原生 108MB 涨到 307MB，在内存吃紧的机器上会被 LMK 反复杀死；
@@ -30,6 +31,7 @@ internal object NonMainFeatures {
             SkipRewardedAds::class.java,
             SkipSplash::class.java,
             FingerprintPay::class.java,
+            RiskScannerRootSpoof::class.java,
         )
     }
 
@@ -66,6 +68,11 @@ internal object NonMainFeatures {
                 SkipRewardedAds.meta("跳过激励广告", listOf("小程序")),
                 SkipSplash.meta("跳过启动页面", listOf("小程序")),
                 FingerprintPay.meta("指纹支付", listOf("红包与支付")),
+            )
+
+            // RiskScannerReqBufferService 在 :hotpot.. 进程执行 Java 侧 Root 检测并上报。
+            com.AARCNoa.zhiyou.utils.TargetProcesses.PROC_HOTPOT -> listOf(
+                RiskScannerRootSpoof.meta("风险扫描 Root 伪装", listOf("系统与隐私")),
             )
 
             else -> emptyList()

@@ -6,7 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.AARCNoa.zhiyou.ui.content.TextButton
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -38,7 +38,7 @@ import java.util.Locale
 @Feature(
     name = "导出聊天记录",
     categories = ["批量操作"],
-    description = "导出选中对话的聊天记录为 TXT / CSV / JSON 格式，保存到 Download/zhiyou 目录"
+    description = "导出选中对话的聊天记录为 TXT / CSV / JSON 格式，保存到 Download/wxastore 目录"
 )
 object ExportChatHistory : ClickableFeature() {
 
@@ -81,7 +81,7 @@ object ExportChatHistory : ClickableFeature() {
                     text = {
                         DefaultColumn {
                             Text("已选择 ${selectedWxIds.size} 个对话")
-                            Text("导出后文件将保存到: Download/zhiyou/")
+                            Text("导出后文件将保存到: Download/wxastore/")
                             Spacer(Modifier.padding(top = 8.dp))
                             ExportFormat.values().forEach { format ->
                                 TextButton(
@@ -116,7 +116,7 @@ object ExportChatHistory : ClickableFeature() {
                 exportDir.mkdirs()
 
                 val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-                val fileName = "wcx_chat_export_${timeStamp}.${format.ext}"
+                val fileName = "chat_export_${timeStamp}.${format.ext}"
                 val outputFile = File(exportDir, fileName)
 
                 FileWriter(outputFile, Charsets.UTF_8).use { writer ->
@@ -189,6 +189,8 @@ object ExportChatHistory : ClickableFeature() {
     private fun exportAsCsv(writer: FileWriter, wxIds: Set<String>) {
         val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
+        // Excel 打开 UTF-8 CSV 需要 BOM，否则中文表头和内容会乱码。
+        writer.write("\uFEFF")
         writer.write("对话ID,对话名称,消息ID,发送时间,发送方,消息类型,内容")
         writer.write("\n")
 

@@ -724,6 +724,12 @@ object WeMessageApi : ApiFeature(), IResolveDex {
 
     fun revokeMsg(msgInfo: MessageInfo): Boolean {
         return try {
+            // 微信撤回协议只接受自己发出、2 分钟内的消息。非本人消息直接拒绝，
+            // 避免脚本/UI 调用后拿到 true，实际服务端必然失败。
+            if (!msgInfo.isSelfSender) {
+                WeLogger.w(TAG, "revoke skipped: not self-sent msgSvrId=${msgInfo.serverId}")
+                return false
+            }
             WeLogger.i(TAG, "revoking message: msgSvrId=${msgInfo.serverId}")
             val netScene = ctorNetSceneRevokeMsg.newInstance(msgInfo.instance, "你撤回了一条消息", "")
             WeNetSceneApi.sendNetScene(netScene)
@@ -1998,7 +2004,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 根据 md5 解密贴纸并保存到 Download/zhiyou/。
+     * 根据 md5 解密贴纸并保存到 Download/wxastore/。
      * @return 保存后的文件路径, 失败返回 null
      */
     fun saveStickerByMd5(md5: String, fileName: String? = null): String? {
@@ -2017,7 +2023,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 根据 msgSvrId 解密贴纸并保存到 Download/zhiyou/。
+     * 根据 msgSvrId 解密贴纸并保存到 Download/wxastore/。
      * @return 保存后的文件路径, 失败返回 null
      */
     fun cacheAndSaveSticker(msgSvrId: Long): String? {
@@ -2029,7 +2035,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 根据加密路径解码语音 (silk → mp3) 并保存到 Download/zhiyou/。
+     * 根据加密路径解码语音 (silk → mp3) 并保存到 Download/wxastore/。
      * @return 保存后的 mp3 文件路径, 失败返回 null
      */
     fun saveVoiceByEncPath(encPath: String): String? {
@@ -2053,7 +2059,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 根据 msgSvrId 解码语音 (silk → mp3) 并保存到 Download/zhiyou/。
+     * 根据 msgSvrId 解码语音 (silk → mp3) 并保存到 Download/wxastore/。
      * @return 保存后的 mp3 文件路径, 失败返回 null
      */
     fun cacheAndSaveVoice(msgSvrId: Long): String? {
@@ -2117,7 +2123,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      * 直接复用即可, 无需按 msgSvrId 重新查库重建 —— 重建出的实例可能字段缺失或压根查不到行,
      * 导致微信内部 [op0.q.u]/parse msg 返回 null 后被解引用而抛 NPE。
      *
-     * 缓存与下载分离 —— 此方法只负责把文件缓存到微信内部, 不拷贝到 Download/zhiyou/。
+     * 缓存与下载分离 —— 此方法只负责把文件缓存到微信内部, 不拷贝到 Download/wxastore/。
      * @return 缓存后文件在微信内部的绝对路径, 失败返回 null
      */
     fun cacheFile(msgInfoInstance: Any): String? {
@@ -2164,8 +2170,8 @@ object WeMessageApi : ApiFeature(), IResolveDex {
     }
 
     /**
-     * 下载文件 (直接使用已有的 msgInfo 实例): 先确保文件已缓存到微信内部, 再拷贝到 Download/zhiyou/。
-     * @return 拷贝到 Download/zhiyou/ 后的绝对路径, 失败返回 null
+     * 下载文件 (直接使用已有的 msgInfo 实例): 先确保文件已缓存到微信内部, 再拷贝到 Download/wxastore/。
+     * @return 拷贝到 Download/wxastore/ 后的绝对路径, 失败返回 null
      */
     fun downloadFile(msgInfoInstance: Any): String? {
         return try {
@@ -2189,7 +2195,7 @@ object WeMessageApi : ApiFeature(), IResolveDex {
      * 下载文件 (按 msgSvrId 重新查库重建 msgInfo 实例)。
      * 能拿到实例时请改用 [downloadFile] 的实例重载。
      * @param talker 会话 username; 传 null 时自动从 message 表反查 (仅覆盖 C2C/群聊)。
-     * @return 拷贝到 Download/zhiyou/ 后的绝对路径, 失败返回 null
+     * @return 拷贝到 Download/wxastore/ 后的绝对路径, 失败返回 null
      */
     fun downloadFile(msgSvrId: Long, talker: String? = null): String? {
         return try {

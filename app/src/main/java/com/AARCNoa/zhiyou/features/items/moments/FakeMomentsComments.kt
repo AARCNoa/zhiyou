@@ -2,7 +2,7 @@ package com.AARCNoa.zhiyou.features.items.moments
 
 import android.content.ContentValues
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue

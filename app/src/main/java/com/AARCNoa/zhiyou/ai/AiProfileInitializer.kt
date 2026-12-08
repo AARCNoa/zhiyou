@@ -178,7 +178,7 @@ object AiProfileInitializer {
             } finally {
                 running.remove(wxId)
             }
-        }, "wcx-ai-init").start()
+        }, "ai-init").start()
         return true
     }
 

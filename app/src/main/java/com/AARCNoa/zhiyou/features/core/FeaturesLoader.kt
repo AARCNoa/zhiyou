@@ -12,6 +12,9 @@ import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.dexkit.cache.DexCacheManager
 import com.AARCNoa.zhiyou.dexkit.resolution.resolveAllDex
 import com.AARCNoa.zhiyou.features.api.ui.WeSettingsInjector
+import com.AARCNoa.zhiyou.features.items.contacts.hidecontacts.HiddenContactSurfaceMigration
+import com.AARCNoa.zhiyou.features.items.system.AntiDetectionGuard
+import com.AARCNoa.zhiyou.features.items.system.NativeAntiDetection
 import com.AARCNoa.zhiyou.preferences.WePrefs
 import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.TargetProcesses
@@ -45,7 +48,8 @@ object FeaturesLoader {
 
     /** 该功能是否正在等待 DexKit 解析；等待期间 onEnable 里的 hook 会被静默跳过。 */
     internal fun isAwaitingDexResolution(feature: BaseFeature): Boolean =
-        resolutionRunning && feature !is WeSettingsInjector && resolutionPending.contains(feature)
+        resolutionRunning && feature !is WeSettingsInjector && feature !is AlwaysOnFeature &&
+            resolutionPending.contains(feature)
 
     /** 首次安装/缓存失效后是否仍在后台解析锚点；界面据此显示「正在适配」。 */
     val isResolving: Boolean
@@ -96,7 +100,18 @@ object FeaturesLoader {
             return
         }
 
+        // 先初始化 FeaturesProvider，让注解扫描器把功能键名写入对象，再执行覆盖关闭。
         val allFeatures = FeaturesProvider.ALL_HOOK_ITEMS
+        // 旧版本「密友各隐藏面默认开启」的兼容：只改已有隐藏名单的用户，新安装不写任何开关。
+        runCatching { HiddenContactSurfaceMigration.migrateLegacyDefaults() }
+            .onFailure { WeLogger.e(TAG, "密友隐藏面默认值迁移失败", it) }
+        runCatching { NativeAntiDetection.resetAfterUpgradeIfNeeded() }
+            .onFailure { WeLogger.e(TAG, "防检测覆盖关闭迁移失败", it) }
+        // 统一防检测的 native 部分不依赖 DexKit：首次安装/缓存重建期间 guard 还在等待
+        // 锚点解析（不会 enable），若只靠它写 flag，native_init 会一直读不到标记。
+        // 这里先把标记和 native 钩子落地，避免「开关默认开启但没生效」的空窗。
+        runCatching { NativeAntiDetection.syncOnStartup(AntiDetectionGuard.effectiveEnabled) }
+            .onFailure { WeLogger.e(TAG, "防检测 native 启动同步失败", it) }
         val allDexItems = allFeatures.filterIsInstance<IResolveDex>()
 
         verifyNonMainRegistry()
@@ -130,7 +145,7 @@ object FeaturesLoader {
                     return@forEach
                 }
 
-                if (isBroken && feature !is WeSettingsInjector) {
+                if (isBroken && feature !is WeSettingsInjector && feature !is AlwaysOnFeature) {
                     WeLogger.w(TAG, "skipping ${feature.name} — incomplete cache, awaiting re-resolution")
                     return@forEach
                 }
@@ -370,6 +385,14 @@ object FeaturesLoader {
             // API 先启动，功能才能拿到可用的服务。
             if (resolvedItems.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
+                    // 内置常驻功能已经先启动了，这里只补它依赖 DexKit 的部分。
+                    resolvedItems.forEach { (it as? AlwaysOnFeature)?.onAnchorsResolved() }
+                    // 设置入口是例外：启动时锚点未解析会跳过注入，且不参与下面的 startup()
+                    // 重跑（会重复挂 LauncherUI）。这里只补注入本身，入口不必等微信重启。
+                    if (resolvedItems.any { it === WeSettingsInjector }) {
+                        runCatching { WeSettingsInjector.retryInjectionAfterDexResolved() }
+                            .onFailure { WeLogger.w(TAG, "设置入口补注入失败", it) }
+                    }
                     resolvedItems.filterIsInstance<ApiFeature>()
                         .filter { it !== WeSettingsInjector && !it.isActive }
                         .forEach { api ->

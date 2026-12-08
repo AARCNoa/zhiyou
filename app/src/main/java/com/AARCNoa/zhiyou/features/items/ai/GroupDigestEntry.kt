@@ -113,7 +113,7 @@ object GroupDigestEntry {
         Thread({
             runCatching { AiOverviewEntryState.initialize() }
             Handler(Looper.getMainLooper()).post { applyEntryVisibility() }
-        }, "WCX-OverviewSource").start()
+        }, "overview-source").start()
         // 冷启动时模块可能晚于 LauncherUI.onResume 加载，那次 resume 已经错过：
         // 不补这一次，入口要等用户切一次页面才会出现。注册那一刻首页往往还没起来，
         // 所以按秒重试，拿到 LauncherUI 就当作一次 resume。
@@ -150,11 +150,15 @@ object GroupDigestEntry {
 
     private fun onResume(act: Activity) {
         if (act.javaClass.name != LAUNCHER) return
-        // 已经从别的页面回来：只要还挂在窗口上就别重挂，否则每返回一次就闪一下。
-        val current = root
-        if ((current == null || current.parent == null) && AiOverviewEntryState.visible) {
-            attachFloating(act)
-        }
+        // 回到首页时重算一次来源：开关写入时的事件可能早于好友索引预热（refresh 会跳过），
+        // 也可能入口注册时 LauncherUI 还没起来。这里补一次，入口不必等下一次冷启动。
+        runCatching { AiOverviewEntryState.refresh() }
+        // 直接走一次完整 sync：既记录「首页可见」供后续开关事件补挂，也把可见性按当前
+        // Tab/面板状态落好，避免只挂载、不设 visibility 的中间态。
+        sync(
+            act,
+            HomeSidePanelFeature.isHomePageActive(act) && !HomeSidePanelFeature.isPanelOpen,
+        )
         startPolling(act)
     }
 
@@ -234,7 +238,14 @@ object GroupDigestEntry {
             if (show) refreshUnread()
             return
         }
-        if (show) lastActivity?.let { attachFloating(it) }
+        if (show) {
+            // 事件触发时可能还没有任何 resume 记录（模块晚于 LauncherUI 加载）：
+            // 以当前栈顶补一次挂载，否则开关开了也要等用户切页才出现。
+            val target = lastActivity ?: runCatching { getTopMostActivity() }
+                .getOrNull()
+                ?.takeIf { it.javaClass.name == LAUNCHER }
+            target?.let { attachFloating(it) }
+        }
     }
 
     fun detach() {

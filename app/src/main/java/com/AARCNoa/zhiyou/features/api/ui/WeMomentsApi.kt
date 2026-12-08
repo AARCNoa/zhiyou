@@ -133,7 +133,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             returnType(Void.TYPE)
         }
     }
-    private val methodGetSnsInfoByLocalId by dexMethod {
+    private val methodGetSnsInfoByLocalId by dexMethod(allowFailure = true) {
         matcher {
             paramTypes("int")
             returnType(SNS_INFO_CLASS)
@@ -143,21 +143,21 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             )
         }
     }
-    private val methodGetSnsInfoStorage by dexMethod {
+    private val methodGetSnsInfoStorage by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.model")
         matcher {
             modifiers = Modifier.STATIC
             paramCount(0)
-            returnType(methodGetSnsInfoByLocalId.method.declaringClass)
+            // 8.0.80 的存储类被混淆（f2），不要按未混淆类名匹配。
             usingStrings(
                 "com.tencent.mm.plugin.sns.model.SnsCore",
                 "getSnsInfoStorage"
             )
         }
     }
-    private val methodGetSnsInfoBySnsId by dexMethod {
+    private val methodGetSnsInfoBySnsId by dexMethod(allowFailure = true) {
+        searchPackages("com.tencent.mm.plugin.sns.storage")
         matcher {
-            declaredClass(methodGetSnsInfoByLocalId.method.declaringClass)
             paramTypes("long")
             returnType(SNS_INFO_CLASS)
             usingStrings("select *,rowid from SnsInfo  where SnsInfo.snsId=")
@@ -803,10 +803,10 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
     fun postTextAndVideo(context: Context, text: String, videoPath: String, thumbPath: String, sdkId: String? = null, sdkAppName: String? = null): Boolean {
         return try {
-            val tempVideo = KnownPaths.moduleCache / "wcx_moments_temp_${System.currentTimeMillis()}.mp4"
+            val tempVideo = KnownPaths.moduleCache / "moments_temp_${System.currentTimeMillis()}.mp4"
             val tempVideoPath = tempVideo.absolutePathString()
 
-            val tempThumb = KnownPaths.moduleCache / "wcx_moments_temp_${System.currentTimeMillis()}.jpg"
+            val tempThumb = KnownPaths.moduleCache / "moments_temp_${System.currentTimeMillis()}.jpg"
             val tempThumbPath = tempThumb.absolutePathString()
             if (!copyExistingFile(thumbPath, tempThumbPath)) return false
 
@@ -950,6 +950,19 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             null
         }
     }
+
+    /** 按 `SnsInfo.rowid` 取一条；供 DELETE 过滤按 rowid 反查作者。 */
+    fun getSnsInfoByRowId(rowId: Int): Any? {
+        if (rowId <= 0) return null
+        return runCatching {
+            val storage = methodGetSnsInfoStorage.method.invoke(null)
+            methodGetSnsInfoByLocalId.method.invoke(storage, rowId)
+        }.getOrElse { error ->
+            WeLogger.e(TAG, "failed to get Moments snsInfo by rowId=$rowId", error)
+            null
+        }
+    }
+
 
     /**
      * 改写一条朋友圈的 `attrBuf` 并**立即写回**（设置/清除伪点赞用）。
@@ -1367,7 +1380,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
     private fun generateVideoThumb(context: Context, videoPath: String): String? {
         return runCatching {
-            val localVideo = KnownPaths.moduleCache / "wcx_moments_thumb_src_${System.currentTimeMillis()}.mp4"
+            val localVideo = KnownPaths.moduleCache / "moments_thumb_src_${System.currentTimeMillis()}.mp4"
             val localVideoPath = localVideo.absolutePathString()
             val sourcePath = if (videoPath.asPath.isRegularFile()) {
                 videoPath
@@ -1376,7 +1389,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
                 localVideoPath
             }
 
-            val thumbFile = KnownPaths.moduleCache / "wcx_moments_thumb_${System.currentTimeMillis()}.jpg"
+            val thumbFile = KnownPaths.moduleCache / "moments_thumb_${System.currentTimeMillis()}.jpg"
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(sourcePath)
@@ -1402,7 +1415,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             val localVideo = if (isRegularFile) {
                 null
             } else {
-                KnownPaths.moduleCache / "wcx_moments_probe_${System.currentTimeMillis()}.mp4"
+                KnownPaths.moduleCache / "moments_probe_${System.currentTimeMillis()}.mp4"
             }
             val sourcePath = localVideo?.let { file ->
                 if (!copyExistingFile(path, file.absolutePathString())) return@withContext false
@@ -1738,8 +1751,8 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
     private fun resolveLivePhotoFieldAccessors(): LivePhotoFieldAccessors {
         val probe = galleryLivePhotoMediaItemCtor.newInstance(
             -1L,
-            "wcx_live_probe_video",
-            "wcx_live_probe_cover",
+            "live_probe_video",
+            "live_probe_cover",
             MIME_IMAGE_JPEG
         )
         val intRoles = mutableMapOf<String, Field>()
@@ -1796,7 +1809,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             val sourcePath = if (videoPath.asPath.isRegularFile()) {
                 videoPath
             } else {
-                val temp = KnownPaths.moduleCache / "wcx_moments_probe_live_${System.currentTimeMillis()}.mp4"
+                val temp = KnownPaths.moduleCache / "moments_probe_live_${System.currentTimeMillis()}.mp4"
                 if (!copyExistingFile(videoPath, temp.absolutePathString())) return@runCatching
                 tempVideo = temp
                 temp.absolutePathString()
@@ -2205,7 +2218,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
             // 已是可读的真实文件则直接用
             if (regularFileSize(srcPath) > 0L) return srcPath
 
-            val dest = KnownPaths.moduleCache / "wcx_moments_img_${System.currentTimeMillis()}_$index.jpg"
+            val dest = KnownPaths.moduleCache / "moments_img_${System.currentTimeMillis()}_$index.jpg"
             val destPath = dest.absolutePathString()
             if (!copyExistingFile(srcPath, destPath)) {
                 WeLogger.e(TAG, "materialize failed (copy): $srcPath")
@@ -2222,7 +2235,7 @@ object WeMomentsApi : ApiFeature(), IResolveDex {
 
     fun materializeVideoToTemp(context: Context, srcPath: String, index: Int = 0): String? {
         return runCatching {
-            val dest = KnownPaths.moduleCache / "wcx_moments_video_${System.currentTimeMillis()}_$index.mp4"
+            val dest = KnownPaths.moduleCache / "moments_video_${System.currentTimeMillis()}_$index.mp4"
             val destPath = dest.absolutePathString()
             if (!copyExistingFile(srcPath, destPath)) {
                 WeLogger.e(TAG, "failed to materialize Moments video to cache: $srcPath")

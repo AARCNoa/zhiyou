@@ -53,12 +53,30 @@ use libc::{c_ulong, size_t, ssize_t};
 // `hook_func` callback — which is lsplant-backed and only works for ART
 // methods — it rewrites the entry of arbitrary native functions, so it can hook
 // libc/libdl symbols such as `openat`, `ptrace` and `syscall`.
+type ShadowHookHookedFn = unsafe extern "C" fn(
+    error_number: c_int,
+    lib_name: *const c_char,
+    sym_name: *const c_char,
+    sym_addr: *mut c_void,
+    new_addr: *mut c_void,
+    orig_addr: *mut c_void,
+    arg: *mut c_void,
+);
+
 unsafe extern "C" {
     fn shadowhook_init(mode: c_int, debuggable: bool) -> c_int;
     fn shadowhook_hook_sym_addr(
         sym_addr: *mut c_void,
         new_addr: *mut c_void,
         orig_addr: *mut *mut c_void,
+    ) -> *mut c_void;
+    fn shadowhook_hook_sym_name_callback(
+        lib_name: *const c_char,
+        sym_name: *const c_char,
+        new_addr: *mut c_void,
+        orig_addr: *mut *mut c_void,
+        hooked: Option<ShadowHookHookedFn>,
+        hooked_arg: *mut c_void,
     ) -> *mut c_void;
     fn shadowhook_unhook(stub: *mut c_void) -> c_int;
     fn shadowhook_get_errno() -> c_int;
@@ -154,8 +172,13 @@ static KEYWORDS: &[&[u8]] = &[
     b"frida",
     b"dobby",
     b"sandhook",
+    b"shadowhook",
     b"whale",
     b"taichi",
+    b"zhiyou",
+    b"AARCNoa",
+    b"silk_codec",
+    b"hchat",
 ];
 
 // Backups of the original function entry points (stored as usize; 0 = unset).
@@ -171,6 +194,8 @@ static ORIG_READLINKAT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSCALL: AtomicUsize = AtomicUsize::new(0);
 static ORIG_STAT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LSTAT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPEN2: AtomicUsize = AtomicUsize::new(0);
+static ORIG_OPENAT2: AtomicUsize = AtomicUsize::new(0);
 
 const ALL_BACKUPS: &[&AtomicUsize] = &[
     &ORIG_OPENAT,
@@ -185,11 +210,15 @@ const ALL_BACKUPS: &[&AtomicUsize] = &[
     &ORIG_SYSCALL,
     &ORIG_STAT,
     &ORIG_LSTAT,
+    &ORIG_OPEN2,
+    &ORIG_OPENAT2,
 ];
 
 // Original-function typedefs.
 type OpenatFn = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
 type OpenFn = unsafe extern "C" fn(*const c_char, c_int, c_int) -> c_int;
+type Open2Fn = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
+type Openat2Fn = unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int;
 type FaccessatFn = unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int;
 type AccessFn = unsafe extern "C" fn(*const c_char, c_int) -> c_int;
 type PropGetFn = unsafe extern "C" fn(*const c_char, *mut c_char) -> c_int;
@@ -343,6 +372,37 @@ unsafe extern "C" fn my_open64(path: *const c_char, flags: c_int, mode: c_int) -
     }
 }
 
+// bionic 的 `__open_2` / `__openat_2` 会直接调用 libc 内部 `__openat`，不经过
+// 导出的 `open`/`openat` 符号。libmarsquic 正是用 `__open_2` 读
+// `/proc/self/status` 检查 `TracerPid`，不补这两个入口就会绕过上面的清洗。
+unsafe extern "C" fn my_open2(path: *const c_char, flags: c_int) -> c_int {
+    unsafe {
+        let orig: Open2Fn = transmute(ORIG_OPEN2.load(Ordering::Acquire));
+        if ENABLED.load(Ordering::Acquire)
+            && !path.is_null()
+            && proc_sensitive(CStr::from_ptr(path).to_bytes())
+        {
+            let real = orig(path, flags);
+            return if real >= 0 { build_sanitized(real) } else { real };
+        }
+        orig(path, flags)
+    }
+}
+
+unsafe extern "C" fn my_openat2(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    unsafe {
+        let orig: Openat2Fn = transmute(ORIG_OPENAT2.load(Ordering::Acquire));
+        if ENABLED.load(Ordering::Acquire)
+            && !path.is_null()
+            && proc_sensitive(CStr::from_ptr(path).to_bytes())
+        {
+            let real = orig(dirfd, path, flags);
+            return if real >= 0 { build_sanitized(real) } else { real };
+        }
+        orig(dirfd, path, flags)
+    }
+}
+
 unsafe extern "C" fn my_prop_get(name: *const c_char, value: *mut c_char) -> c_int {
     unsafe {
         let orig: PropGetFn = transmute(ORIG_PROP_GET.load(Ordering::Acquire));
@@ -352,6 +412,10 @@ unsafe extern "C" fn my_prop_get(name: *const c_char, value: *mut c_char) -> c_i
                 Some(b"0")
             } else if n == b"ro.secure" {
                 Some(b"1")
+            } else if n == b"persist.sys.root_access" {
+                // libwechatnormsg 的 ab() 在目录集合里找不到 su 时回退读这个属性，
+                // stoi > 0 即判 Root。这里必须一起 spoof，否则 faccessat 被绕过时仍会命中。
+                Some(b"0")
             } else if contains(n, b"magisk") || contains(n, b"supolicy") {
                 Some(b"")
             } else {
@@ -523,6 +587,147 @@ pub fn disable_from_java() {
     logi!("anti-detect: disabled at runtime");
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// GetWCProbeAPI: replace the returned vtable
+//
+// libwechatnormsg exports GetWCProbeAPI(ctx), which returns a pointer to a
+// three-slot table, or NULL when its own env probe (sub_1C63C) reports a hit:
+//
+//   vtable[0] = 0x37840  -> returns 0x13270001
+//   vtable[1] = 0x3784C  -> command dispatcher (cmd in w1, 32-byte out buffer)
+//   vtable[2] = 0x590DA4 -> third handler
+//
+// The native consumers (libwechatmm / libMMProtocalJni / libwechatpaynetwork)
+// call vtable[1]. Returning NULL is the "detected" branch, so do not use it as
+// a block: return our own table instead, keeping the version slot and the
+// original dispatcher's return code while zeroing whatever it wrote.
+// ─────────────────────────────────────────────────────────────────────────────
+
+static ORIG_GET_WC_PROBE_API: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PROBE_FN: AtomicUsize = AtomicUsize::new(0);
+static mut ORIG_GET_WC_PROBE_API_RAW: *mut c_void = ptr::null_mut();
+static mut PROBE_VTABLE: [usize; 3] = [0; 3];
+
+type GetWCProbeApiFn = unsafe extern "C" fn(ctx: *mut c_void) -> *mut c_void;
+type ProbeFn = unsafe extern "C" fn(
+    env: *mut c_void,
+    cmd: i32,
+    a3: i32,
+    a4: i32,
+    buf: *mut u8,
+    len: usize,
+    a7: *mut c_void,
+) -> i32;
+
+unsafe extern "C" fn probe_version_stub() -> u32 {
+    0x1327_0001
+}
+
+unsafe extern "C" fn probe_dispatch_stub(
+    env: *mut c_void,
+    cmd: i32,
+    a3: i32,
+    a4: i32,
+    buf: *mut u8,
+    len: usize,
+    a7: *mut c_void,
+) -> i32 {
+    let orig_addr = ORIG_PROBE_FN.load(Ordering::Acquire);
+    let ret = if orig_addr != 0 {
+        let orig: ProbeFn = transmute(orig_addr);
+        orig(env, cmd, a3, a4, buf, len, a7)
+    } else {
+        0
+    };
+    // Keep the original return code (callers use it for success/failure), but
+    // never let the probe's payload reach the caller.
+    if !buf.is_null() && len > 0 && len <= 4096 {
+        core::ptr::write_bytes(buf, 0, len);
+    }
+    ret
+}
+
+unsafe extern "C" fn probe_other_stub(
+    _env: *mut c_void,
+    _cmd: i32,
+    _a3: i32,
+    _a4: i32,
+    _buf: *mut u8,
+    _len: usize,
+    _a7: *mut c_void,
+) -> i32 {
+    0
+}
+
+unsafe extern "C" fn my_get_wc_probe_api(ctx: *mut c_void) -> *mut c_void {
+    let orig_addr = ORIG_GET_WC_PROBE_API.load(Ordering::Acquire);
+    if orig_addr == 0 {
+        return ptr::null_mut();
+    }
+    let orig: GetWCProbeApiFn = transmute(orig_addr);
+
+    if !ENABLED.load(Ordering::Acquire) {
+        return orig(ctx);
+    }
+
+    let orig_vtable = orig(ctx) as *const usize;
+    let vtable = &raw mut PROBE_VTABLE;
+    if !orig_vtable.is_null() {
+        let v0 = ptr::read(orig_vtable);
+        let v1 = ptr::read(orig_vtable.add(1));
+        let v2 = ptr::read(orig_vtable.add(2));
+        ORIG_PROBE_FN.store(v1, Ordering::Release);
+        (*vtable)[0] = v0;
+        (*vtable)[1] = probe_dispatch_stub as *const () as usize;
+        (*vtable)[2] = v2;
+    } else {
+        // Original took the detection-hit path. Still hand out a valid table:
+        // version stays compatible, dispatcher returns empty payloads.
+        (*vtable)[0] = probe_version_stub as *const () as usize;
+        (*vtable)[1] = probe_dispatch_stub as *const () as usize;
+        (*vtable)[2] = probe_other_stub as *const () as usize;
+    }
+    vtable as *mut c_void
+}
+
+unsafe extern "C" fn probe_hooked_callback(
+    error_number: c_int,
+    _lib_name: *const c_char,
+    _sym_name: *const c_char,
+    _sym_addr: *mut c_void,
+    _new_addr: *mut c_void,
+    orig_addr: *mut c_void,
+    _arg: *mut c_void,
+) {
+    if error_number == 0 {
+        ORIG_GET_WC_PROBE_API.store(orig_addr as usize, Ordering::Release);
+        logi!("anti-detect: GetWCProbeAPI hooked");
+    } else {
+        logw!("anti-detect: GetWCProbeAPI hook failed (errno {error_number})");
+    }
+}
+
+/// Register the GetWCProbeAPI hook. Uses the callback form so it also works
+/// when libwechatnormsg has not been loaded yet (it is loaded lazily by
+/// WeChat's own consumers, not at process start).
+unsafe fn install_probe_hook() -> bool {
+    let stub = shadowhook_hook_sym_name_callback(
+        c"libwechatnormsg.so".as_ptr(),
+        c"GetWCProbeAPI".as_ptr(),
+        my_get_wc_probe_api as *mut c_void,
+        &raw mut ORIG_GET_WC_PROBE_API_RAW,
+        Some(probe_hooked_callback),
+        ptr::null_mut(),
+    );
+    if stub.is_null() {
+        let errno = shadowhook_get_errno();
+        logw!("anti-detect: GetWCProbeAPI schedule failed (errno {errno})");
+        return false;
+    }
+    logi!("anti-detect: GetWCProbeAPI hook scheduled");
+    true
+}
+
 /// Install the anti-detection hooks (idempotent). Returns false if the native
 /// hook primitive was never handed to us by the framework.
 fn install_hooks() -> bool {
@@ -543,6 +748,8 @@ fn install_hooks() -> bool {
             return false;
         }
 
+        install_probe_hook();
+
         hook_one(
             c"openat",
             my_openat as *mut c_void,
@@ -554,6 +761,18 @@ fn install_hooks() -> bool {
             c"open64",
             my_open64 as *mut c_void,
             &ORIG_OPEN64,
+            &mut st.stubs,
+        );
+        hook_one(
+            c"__open_2",
+            my_open2 as *mut c_void,
+            &ORIG_OPEN2,
+            &mut st.stubs,
+        );
+        hook_one(
+            c"__openat_2",
+            my_openat2 as *mut c_void,
+            &ORIG_OPENAT2,
             &mut st.stubs,
         );
         hook_one(
@@ -594,22 +813,23 @@ fn install_hooks() -> bool {
 
 /// Path of the on-disk flag that the Java feature writes to request the hooks.
 ///
-/// Must match `NativeAntiDetection.flagFile` on the Kotlin side:
-/// `/storage/emulated/0/Android/data/<host-pkg>/zhiyou/native_anti_detection_enabled.flag`
+/// Must match `KnownPaths.FLAG_NAME` / `NativeAntiDetection.flagFile`:
+/// `/storage/emulated/0/Android/data/<host-pkg>/cache/wxastore/n.flag`
 /// where `<host-pkg>` is the WeChat process we are running inside.
 fn flag_file_path() -> Option<std::path::PathBuf> {
     // We are injected into the host (WeChat) process, so its own package name
     // is the current package. Read it from the app data dir the runtime exposes.
     //
-    // "zhiyou" must stay in sync with NativeAntiDetection on the Kotlin side:
+    // "wxastore" / "n.flag" must stay in sync with KnownPaths on the Kotlin side:
     // changing either one without rebuilding the .so makes the flag invisible to
     // the native layer, and a missing flag means no hook is installed at all.
     let pkg = current_package_name()?;
     Some(
         std::path::Path::new("/storage/emulated/0/Android/data")
             .join(&pkg)
-            .join("zhiyou")
-            .join("native_anti_detection_enabled.flag"),
+            .join("cache")
+            .join("wxastore")
+            .join("n.flag"),
     )
 }
 

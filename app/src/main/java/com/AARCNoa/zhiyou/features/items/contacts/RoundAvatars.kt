@@ -1,7 +1,7 @@
 package com.AARCNoa.zhiyou.features.items.contacts
 
 import androidx.activity.ComponentActivity
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue

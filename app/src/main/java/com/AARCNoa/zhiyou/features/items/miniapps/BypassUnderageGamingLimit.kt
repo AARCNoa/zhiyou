@@ -19,13 +19,9 @@ object BypassUnderageGamingLimit : SwitchFeature() {
     private const val TAG = "BypassUnderageGamingLimit"
 
     /**
-     * 防沉迷拦截页的 URL 特征（8.0.80 实测）：
-     * - 旧版人脸识别页：`jiazhang.qq.com/healthy/dist/faceRecognition/game_no.html`
-     * - 8.0.80 家长平台：`jiazhang.qq.com/wap/family`
-     * - 8.0.80 小游戏年龄提示：`game.weixin.qq.com/.../minigame/static/age-tips`
-     *
-     * 旧实现只认第一条的完整前缀。后两条在 8.0.80 上是新页面，认不到就等于没绕过；
-     * 用 contains 覆盖原来的 startsWith，旧页面同样命中。
+     * 防沉迷拦截页的 URL 特征（8.0.80 实机日志确认）：
+     * 实际拦截页就是 `jiazhang.qq.com/healthy/dist/faceRecognition/game_no.html?...`；
+     * 另外两条是其它入口的兜底，统一用 contains 而不是 startsWith。
      */
     private val LIMIT_URL_MARKERS = arrayOf(
         "jiazhang.qq.com/healthy/dist/faceRecognition/game_no.html",
@@ -45,22 +41,34 @@ object BypassUnderageGamingLimit : SwitchFeature() {
         ).forEach { className ->
             val clazz = className.toClassOrNull() ?: return@forEach
             runCatching {
-                clazz.reflekt().firstMethod("loadUrl").hookBefore {
-                    val url = args.getOrNull(0) as? String ?: return@hookBefore
-                    if (LIMIT_URL_MARKERS.none { url.contains(it) }) return@hookBefore
-                    val webView = thisObject as? View ?: return@hookBefore
-                    // 移出可视区域而不是拦加载：页面本身正常存在，微信拿不到用户操作。
-                    webView.translationX = 99999.0f
-                    webView.translationY = 99999.0f
-                    webView.scaleX = 0.01f
-                    webView.scaleY = 0.01f
-                    WeLogger.i(TAG, "已移走防沉迷页面：${url.take(120)}")
+                // 8.0.80 实际调用的是 loadUrl(String)，而 firstMethod("loadUrl") 会落到
+                // (String, Map) 重载上，hook 收不到任何调用——这是之前“开关开了但没效果”的根因。
+                // 必须遍历全部重载分别 hook。
+                clazz.reflekt().methods { name = "loadUrl" }.forEach { method ->
+                    method.hookBefore {
+                        val url = args.getOrNull(0) as? String ?: return@hookBefore
+                        handleLimitPage(thisObject, url, className)
+                    }
+                    hooked++
                 }
-                hooked++
             }.onFailure { WeLogger.e(TAG, "hook $className.loadUrl 失败", it) }
         }
         if (hooked == 0) {
             WeLogger.w(TAG, "三个 WebView 类都没 hook 上，防沉迷不会生效")
+        } else {
+            WeLogger.d(TAG, "防沉迷 hook 已装：$hooked 个 loadUrl 重载")
         }
+    }
+
+    private fun handleLimitPage(obj: Any?, url: String, from: String) {
+        if (LIMIT_URL_MARKERS.none { url.contains(it, ignoreCase = true) }) return
+        val webView = obj as? View ?: return
+        // 移出可视区域而不是拦加载：页面本身正常存在，微信拿不到用户操作。
+        webView.translationX = 99999.0f
+        webView.translationY = 99999.0f
+        webView.scaleX = 0.01f
+        webView.scaleY = 0.01f
+        webView.alpha = 0f
+        WeLogger.i(TAG, "已移走防沉迷页面[$from]：${url.take(160)}")
     }
 }

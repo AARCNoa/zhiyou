@@ -45,7 +45,7 @@ object Preferences {
     // ALWAYS check whether sender is group chat!!!
     var matchGenericWxIdExp by prefOption(MATCH_GENERIC_WXID_EXP, true)
 
-    // 「密友功能」分类总开关（默认开启）
-    var hiddenContactsMasterEnabled by prefOption(HIDDEN_CONTACTS_MASTER_ENABLED, true)
+    // 「密友功能」分类总开关（新安装默认关闭；旧版本已有隐藏名单的用户由迁移写回 true）
+    var hiddenContactsMasterEnabled by prefOption(HIDDEN_CONTACTS_MASTER_ENABLED, false)
 
 }

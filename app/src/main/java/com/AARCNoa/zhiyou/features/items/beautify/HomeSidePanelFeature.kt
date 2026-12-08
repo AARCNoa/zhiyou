@@ -310,7 +310,7 @@ object HomeSidePanelFeature : ClickableFeature() {
     var momentsEntryEnabled by WePrefs.prefOption("${PREFS_PREFIX}moments_entry", true)
     var videoEntryEnabled by WePrefs.prefOption("${PREFS_PREFIX}video_entry", true)
     var clearUnreadEnabled by WePrefs.prefOption("${PREFS_PREFIX}clear_unread", true)
-    var wcxSettingsEnabled by WePrefs.prefOption("${PREFS_PREFIX}wcx_settings", true)
+    var wcxSettingsEnabled by WePrefs.prefOption("${PREFS_PREFIX}settings_entry", true)
     var dailyQuoteEnabled by WePrefs.prefOption("${PREFS_PREFIX}daily_quote", true)
 
     // ==================== 头像配置（3 模式）====================
@@ -560,13 +560,17 @@ fun isHomePageActive(act: Activity): Boolean = try {
                 val n = v.javaClass.name
                 // 微信 Tab 独有特征：主会话列表（聊天列表）。通讯录/发现/我 Tab 顶栏也有
                 // ActionBar，仅靠 ActionBar 会全部误判；以会话列表屏幕可见为准。
-                if (n == "com.tencent.mm.ui.conversation.ConversationListView") {
+                // 8.0.80 实装包已从 ConversationListView 换成 ConversationRecyclerView，
+                // 两个类名都要认，否则首页会被判成 false（总览入口/侧边栏一起消失）。
+                val isConversationList =
+                    n == "com.tencent.mm.ui.conversation.ConversationListView" ||
+                        n.endsWith("ConversationRecyclerView")
+                if (isConversationList) {
                     var onScreen = false
                     if (v.isAttachedToWindow && v.isShown) {
                         val r = android.graphics.Rect()
                         onScreen = v.getGlobalVisibleRect(r) && r.width() > 80 && r.height() > 80
                     }
-                    runCatching { diag("CONV v=$n onScreen=$onScreen attached=${v.isAttachedToWindow} shown=${v.isShown}") }
                     if (onScreen) {
                         found = true
                         return
@@ -640,13 +644,11 @@ private fun diagIsHome(act: Activity, fragCls: String?, isHome: Boolean, visible
     val key = "${act.javaClass.name}|$fragCls|$isHome|$visible"
     if (key == lastDiagHomeKey) return
     lastDiagHomeKey = key
-    runCatching {
-        val f = java.io.File("/sdcard/Android/data/com.tencent.mm/WCX/diag.log")
-        f.parentFile?.mkdirs()
-        f.appendText(System.currentTimeMillis().toString() +
-            " isHomePageActive act=${act.javaClass.name} super=${act.javaClass.superclass?.name}" +
-            " frag=$fragCls isHome=$isHome visible=$visible\n")
-    }
+    WeLogger.d(
+        "HomeSidePanel",
+        "isHomePageActive act=${act.javaClass.name} super=${act.javaClass.superclass?.name}" +
+            " frag=$fragCls isHome=$isHome visible=$visible",
+    )
 }
 
 /** 诊断：记录 LauncherUI decor 顶层 view 结构签名（去重）。用户在 4 个 Tab 间切换时，
@@ -675,16 +677,10 @@ private fun dumpTopBar(act: Activity) {
         walk(decor, 0)
         val sig = sb.toString()
         if (sig.isNotBlank() && topBarDiagSet.add(sig)) {
-            val f = java.io.File("/sdcard/Android/data/com.tencent.mm/WCX/diag.log")
-            f.parentFile?.mkdirs()
-            f.appendText(System.currentTimeMillis().toString() + " TOPBAR " + sig.take(1500) + "\n")
+            WeLogger.d("HomeSidePanel", "TOPBAR " + sig.take(1500))
         }
     } catch (e: Throwable) {
-        runCatching {
-            val f = java.io.File("/sdcard/Android/data/com.tencent.mm/WCX/diag.log")
-            f.parentFile?.mkdirs()
-            f.appendText(System.currentTimeMillis().toString() + " TOPBAR ERR $e\n")
-        }
+        runCatching { WeLogger.d("HomeSidePanel", "TOPBAR ERR $e") }
     }
 }
 
@@ -695,9 +691,7 @@ private fun dumpLauncherDiagnostics(act: Activity) {
     if (launcherDiagDone) return
     launcherDiagDone = true
     runCatching {
-        val f = java.io.File("/sdcard/Android/data/com.tencent.mm/WCX/diag.log")
-        f.parentFile?.mkdirs()
-        val append: (String) -> Unit = { s -> f.appendText(System.currentTimeMillis().toString() + " " + s + "\n") }
+        val append: (String) -> Unit = { s -> WeLogger.d("HomeSidePanel", s) }
 
         val sb = StringBuilder()
         var cls: Class<*>? = act.javaClass
@@ -904,7 +898,8 @@ private fun isHomeTabClass(className: String): Boolean {
         }
         val btn = triggerButtonView
         if (btn != null) {
-            val hidden = !home || panelRootView != null || gestureState != GESTURE_IDLE
+            // 只有真正拖动侧栏时才隐藏；ARMED（手指刚按下）不应让入口闪一下。
+            val hidden = !home || panelRootView != null || gestureState == GESTURE_DRAGGING
             val target = if (hidden) View.GONE else View.VISIBLE
             if (btn.visibility != target) btn.visibility = target
         }
@@ -919,7 +914,7 @@ private fun isHomeTabClass(className: String): Boolean {
         // 同一个轮询顺带驱动群总结入口；它自己只在侧边栏轮询不活跃时才算。
         GroupDigestEntry.sync(
             act,
-            visible = home && panelRootView == null && gestureState == GESTURE_IDLE,
+            visible = home && panelRootView == null && gestureState != GESTURE_DRAGGING,
         )
     }
 
@@ -1519,7 +1514,7 @@ private fun isHomeTabClass(className: String): Boolean {
                     if (!act.isFinishing) Toast.makeText(act, "清空未读失败，请查看日志", Toast.LENGTH_SHORT).show()
                 }
             }
-        }, "WCX-MarkAllRead").start()
+        }, "mark-all-read").start()
     }
 
     /** 执行 slot 绑定的功能跳转 */

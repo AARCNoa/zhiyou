@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -50,6 +50,7 @@ import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.reflection.BInt
+import java.lang.ref.WeakReference
 import kotlin.io.path.div
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -98,6 +99,17 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
     @Volatile
     private var isVideoPortraitCached: Boolean = false
 
+    /** 视频解码后的显示宽高（已按 rotation 交换），用于对齐相机预览缓冲尺寸。 */
+    @Volatile
+    private var videoWidthCached = 0
+
+    @Volatile
+    private var videoHeightCached = 0
+
+    /** 微信 Camera1 的预览 SurfaceTexture，用于把它的 buffer 尺寸改成视频尺寸。 */
+    @Volatile
+    private var previewTextureRef: WeakReference<SurfaceTexture>? = null
+
     private val camera2HookBypass = ThreadLocal.withInitial { false }
 
     private val methodLaunchVoipPage by dexMethod(allowFailure = true) {
@@ -123,8 +135,15 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
         }
 
     private fun refreshVideoOrientationCache() {
+        if (sourceType != "file") {
+            videoWidthCached = 0
+            videoHeightCached = 0
+            return
+        }
         val file = VIDEO_PATH.toFile()
         if (!file.exists()) {
+            videoWidthCached = 0
+            videoHeightCached = 0
             isVideoPortraitCached = false
             lastCheckedKey = null
             return
@@ -140,10 +159,14 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val realWidth = if (rotation == 90 || rotation == 270) height else width
             val realHeight = if (rotation == 90 || rotation == 270) width else height
+            videoWidthCached = realWidth
+            videoHeightCached = realHeight
             isVideoPortraitCached = realWidth < realHeight
             WeLogger.d(TAG, "video check: width=$width, height=$height, rotation=$rotation -> isPortrait=$isVideoPortraitCached")
         } catch (e: Exception) {
             WeLogger.e(TAG, "failed to parse video orientation metadata", e)
+            videoWidthCached = 0
+            videoHeightCached = 0
             isVideoPortraitCached = false
         } finally {
             runCatching { retriever.release() }
@@ -183,13 +206,19 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
 
         Camera::class.apply {
             firstMethod { name = "setPreviewTexture" }.hookBefore {
-                WeLogger.i(TAG, "Camera::setPreviewTexture is called")
-
                 if (!shouldInterceptCamera) return@hookBefore
 
-                WeLogger.i(TAG, "should intercept Camera::setPreviewTexture, starting virtual video...")
+                val targetTexture = args[0] as? SurfaceTexture ?: return@hookBefore
 
-                val targetTexture = args[0] as? SurfaceTexture? ?: return@hookBefore
+                // 微信按相机预览尺寸分配 SurfaceTexture 的 buffer；视频比例不一致时，
+                // MediaPlayer 的缩放模式可能在 SurfaceTexture 上被忽略，最终被拉伸。
+                // 把 buffer 直接设成视频显示尺寸，让写入端和视频 1:1。
+                val vw = videoWidthCached
+                val vh = videoHeightCached
+                if (vw > 0 && vh > 0) {
+                    previewTextureRef = WeakReference(targetTexture)
+                    runCatching { targetTexture.setDefaultBufferSize(vw, vh) }
+                }
 
                 args[0] = dummySurfaceTexture
                 startVirtualVideo(
@@ -207,16 +236,49 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
                 val info = args[1] as? Camera.CameraInfo ?: return@hookAfter
 
                 if (isVideoPortrait) {
+                    // 竖屏视频本身已经是正的，再叠加传感器旋转会变成横屏。
+                    info.orientation = 0
+                } else {
                     val isFront = info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT
                     info.orientation = if (isFront) 90 else 270
-                    WeLogger.i(TAG, "portrait video detected: forcing camera orientation to ${info.orientation}")
-                } else {
-                    info.orientation = 0
-                    WeLogger.i(TAG, "landscape video detected: forcing camera orientation to 0")
                 }
                 info.facing = Camera.CameraInfo.CAMERA_FACING_BACK
-                WeLogger.i(TAG, "forcing camera facing to back")
             }
+        }
+
+        // 相机初始化时可能再次按预览尺寸调用 setDefaultBufferSize，这里对同一个
+        // SurfaceTexture 强制回视频尺寸，避免 buffer 又被改回相机预览比例。
+        SurfaceTexture::class.firstMethod {
+            name = "setDefaultBufferSize"
+            parameterCount = 2
+        }.hookBefore {
+            if (!shouldInterceptCamera) return@hookBefore
+            val target = previewTextureRef?.get() ?: return@hookBefore
+            if (thisObject !== target) return@hookBefore
+            val vw = videoWidthCached
+            val vh = videoHeightCached
+            if (vw > 0 && vh > 0) {
+                args[0] = vw
+                args[1] = vh
+            }
+        }
+
+        // 微信默认按 1280x720（16:9）计算预览 Transform，竖屏 9:16 视频会被拉伸。
+        // 直接改 getPreviewSize 返回的 Size 对象，让 Transform 与视频比例一致
+        // （1080x1920 -> 720x1280，编码器通常也支持这个尺寸）。
+        Camera.Parameters::class.firstMethod { name = "getPreviewSize" }.hookAfter {
+            if (!shouldInterceptCamera) return@hookAfter
+            val vw = videoWidthCached
+            val vh = videoHeightCached
+            if (vw <= 0 || vh <= 0) return@hookAfter
+            val forced = scaledPreviewSize(vw, vh)
+            val size = result as? Camera.Size ?: return@hookAfter
+            if (size.width != forced.first || size.height != forced.second) {
+                // 直接改微信缓存的那个 Size，避免 Kotlin 对 Camera.Size 内部类构造器的限制。
+                size.width = forced.first
+                size.height = forced.second
+            }
+            result = size
         }
 
         val cameraDeviceImpl = runCatching {
@@ -246,6 +308,10 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
 
             if (key == CameraCharacteristics.SENSOR_ORIENTATION) {
                 if (isVideoPortrait) {
+                    // 竖屏视频本身已经是正的，再叠加传感器旋转会变成横屏。
+                    result = 0
+                    WeLogger.i(TAG, "portrait video detected: forcing Camera2 SENSOR_ORIENTATION to 0")
+                } else {
                     camera2HookBypass.set(true)
                     val characteristics = thisObject as? CameraCharacteristics
                     val lensFacing = runCatching { characteristics?.get(CameraCharacteristics.LENS_FACING) }.getOrNull()
@@ -253,10 +319,7 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
 
                     val isFront = lensFacing == CameraCharacteristics.LENS_FACING_FRONT
                     result = if (isFront) 90 else 270
-                    WeLogger.i(TAG, "portrait video detected: forcing Camera2 SENSOR_ORIENTATION to $result")
-                } else {
-                    result = 0
-                    WeLogger.i(TAG, "landscape video detected: forcing Camera2 SENSOR_ORIENTATION to 0")
+                    WeLogger.i(TAG, "landscape video detected: forcing Camera2 SENSOR_ORIENTATION to $result")
                 }
             } else if (key == CameraCharacteristics.LENS_FACING) {
                 WeLogger.i(TAG, "forcing lens facing to BACK")
@@ -267,6 +330,9 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
 
     override fun onDisable() {
         isVoipUiActive = false
+        videoWidthCached = 0
+        videoHeightCached = 0
+        previewTextureRef = null
         releasePlayer("disabled")
     }
 
@@ -525,6 +591,17 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
         }
     }
 
+    /** 按视频比例缩放到最长边 1280，保持偶数尺寸，作为微信的“相机预览尺寸”。 */
+    private fun scaledPreviewSize(vw: Int, vh: Int): Pair<Int, Int> {
+        val maxSide = if (vw > vh) vw else vh
+        val scale = if (maxSide > 1280) 1280f / maxSide else 1f
+        var w = (vw * scale).toInt()
+        var h = (vh * scale).toInt()
+        w -= w % 2
+        h -= h % 2
+        return w.coerceAtLeast(2) to h.coerceAtLeast(2)
+    }
+
     private val shouldInterceptCamera: Boolean
         get() = isVoipUiActive && (sourceType == "file" && VIDEO_PATH.toFile().exists() || sourceType == "stream" && streamUrl.isNotEmpty())
 
@@ -557,10 +634,15 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
             player.setSurface(surface)
             player.isLooping = type == "file"
             player.setVolume(0f, 0f)
-            player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT)
+            // SCALE_TO_FIT 会按目标 Surface 的宽高分别缩放，不保持宽高比：
+            // 手机自拍视频与相机输出比例一致所以看不出问题，网上下载的 16:9/4:3
+            // 视频就会被拉伸。改成保持比例、必要时居中裁剪。
+            player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
             player.setOnPreparedListener { preparedPlayer ->
                 if (mediaPlayer !== preparedPlayer) return@setOnPreparedListener
                 runCatching {
+                    // 有些实现只会在 prepare 之后才把缩放模式真正下发到视频渲染器。
+                    preparedPlayer.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
                     preparedPlayer.start()
                     WeLogger.d(TAG, "virtual video playback started")
                 }.onFailure { WeLogger.e(TAG, "failed to start virtual video", it) }
@@ -593,6 +675,7 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
 
         ownedPlaybackSurface?.runCatching { release() }
         ownedPlaybackSurface = null
+        previewTextureRef = null
     }
 
     private data class HijackedArg<T>(

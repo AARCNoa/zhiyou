@@ -850,21 +850,21 @@ private fun AutoTimePage(
                 .padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            WheelColumn(
+            AiWheelColumn(
                 items = listOf("上午", "下午"),
                 selected = if (isPm) 1 else 0,
                 unit = "",
                 modifier = Modifier.weight(1f),
             ) { emit(it, hourIndex, minute) }
-            WheelDivider()
-            WheelColumn(
+            AiWheelDivider()
+            AiWheelColumn(
                 items = hourLabels,
                 selected = hourIndex,
                 unit = "时",
                 modifier = Modifier.weight(1f),
             ) { emit(if (isPm) 1 else 0, it, minute) }
-            WheelDivider()
-            WheelColumn(
+            AiWheelDivider()
+            AiWheelColumn(
                 items = minuteLabels,
                 selected = minute,
                 unit = "分",
@@ -884,87 +884,6 @@ private fun AutoTimePage(
     }
 }
 
-/** 滚轮一行的高度。三列共用，分隔线也按它算。 */
-private val WHEEL_ROW = 40.dp
-
-/** 滚轮可见行数：中间一行选中，上下各两行淡出。 */
-private const val WHEEL_ROWS = 5
-
-/**
- * 一列滚轮。
- *
- * `LazyColumn` + snap：滚动停止后自动对齐到整行。选中项按**视口中心**判定，
- * 不是按 `firstVisibleItemIndex` —— 后者在有 `contentPadding` 时会偏一行。
- *
- * 高度必须固定（[WHEEL_ROWS] 行）：LazyColumn 在无界高度里会直接崩。
- */
-@Composable
-private fun WheelColumn(
-    items: List<String>,
-    selected: Int,
-    unit: String,
-    modifier: Modifier = Modifier,
-    onSelected: (Int) -> Unit,
-) {
-    val state = rememberLazyListState(initialFirstVisibleItemIndex = selected)
-    val fling = rememberSnapFlingBehavior(state)
-
-    LaunchedEffect(state.isScrollInProgress) {
-        if (state.isScrollInProgress) return@LaunchedEffect
-        val info = state.layoutInfo
-        val center = (info.viewportStartOffset + info.viewportEndOffset) / 2
-        val item = info.visibleItemsInfo.firstOrNull {
-            center >= it.offset && center < it.offset + it.size
-        }
-        if (item != null && item.index != selected) onSelected(item.index)
-    }
-
-    Box(modifier.height(WHEEL_ROW * WHEEL_ROWS)) {
-        LazyColumn(
-            state = state,
-            flingBehavior = fling,
-            contentPadding = PaddingValues(vertical = WHEEL_ROW * 2),
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            itemsIndexed(items) { index, label ->
-                val near = index == selected
-                Row(
-                    modifier = Modifier.height(WHEEL_ROW),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Text(
-                        text = label,
-                        fontSize = if (near) 26.sp else 19.sp,
-                        fontWeight = if (near) FontWeight.Medium else FontWeight.Normal,
-                        color = if (near) WxPalette.textPrimary()
-                        else WxPalette.textTertiary().copy(alpha = 0.6f),
-                    )
-                    if (near && unit.isNotEmpty()) {
-                        Text(
-                            text = unit,
-                            fontSize = 11.sp,
-                            color = WxPalette.textTertiary(),
-                            modifier = Modifier.padding(start = 2.dp),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** 三列之间的细竖线：高度取三行，和选中区域等高。 */
-@Composable
-private fun WheelDivider() {
-    Box(
-        Modifier
-            .width(0.5.dp)
-            .height(WHEEL_ROW * 3)
-            .background(WxPalette.divider())
-    )
-}
 
 private fun twoDigits(value: Int): String = value.toString().padStart(2, '0')
 

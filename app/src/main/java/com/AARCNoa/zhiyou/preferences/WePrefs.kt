@@ -53,9 +53,33 @@ abstract class WePrefs protected constructor() : SharedPreferences, SharedPrefer
     abstract val isPersistent: Boolean
 
     companion object {
-        const val PREFS_NAME = "wekit_prefs"
+        /** 中性文件名；旧版 `wekit_prefs` 由 [com.AARCNoa.zhiyou.loader.utils.NativeLoader] 首次启动时迁移。 */
+        const val PREFS_NAME = "mm_prefs"
+        const val LEGACY_PREFS_NAME = "wekit_prefs"
 
-        val default by lazy { MmkvPrefsImpl(PREFS_NAME) }
+        /**
+         * 旧 key 里的 `wcx_` 是模块存在性痕迹；首次访问时把值原样迁到中性 key。
+         * 迁移失败不影响读取（读取方此时已用新 key，拿默认值即可）。
+         */
+        private val LEGACY_KEY_RENAMES = linkedMapOf(
+            "hsp_wcx_settings" to "hsp_settings_entry",
+            "wcx_team_pending" to "team_pending",
+        )
+
+        val default by lazy {
+            MmkvPrefsImpl(PREFS_NAME).also { prefs ->
+                LEGACY_KEY_RENAMES.forEach { (oldKey, newKey) ->
+                    runCatching {
+                        if (prefs.contains(oldKey)) {
+                            if (!prefs.contains(newKey)) {
+                                prefs.getObject(oldKey)?.let { prefs.putObject(newKey, it) }
+                            }
+                            prefs.remove(oldKey)
+                        }
+                    }
+                }
+            }
+        }
 
         fun getBoolOrFalse(key: String): Boolean {
             return default.getBoolOrFalse(key)

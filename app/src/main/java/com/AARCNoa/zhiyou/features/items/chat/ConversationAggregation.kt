@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.content.Intent
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.view.MenuItem
 import android.view.View
@@ -15,6 +16,7 @@ import android.widget.AdapterView
 import android.widget.TextView
 import android.graphics.Canvas
 import android.graphics.Paint
+import com.AARCNoa.zhiyou.BuildConfig
 import android.text.Spannable
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
@@ -33,8 +35,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.Switch
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -198,12 +200,13 @@ object ConversationAggregation : ClickableFeature(),
         legacyFoldersFile
     }
 
-    private fun currentAccountWxid(): String? = runCatching {
-        WeDatabaseApi.getSelfProfileField(SelfProfileField.WXID)
-            ?.toString()
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-    }.getOrNull()
+    private fun currentAccountWxid(): String? =
+        cachedAccountWxid ?: runCatching {
+            WeDatabaseApi.getSelfProfileField(SelfProfileField.WXID)
+                ?.toString()
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()?.also { cachedAccountWxid = it }
 
 
     private const val CONTAINER_UI_NAME = "com.tencent.mm.ui.conversation.ConvBoxServiceConversationUI"
@@ -332,8 +335,16 @@ object ConversationAggregation : ClickableFeature(),
     @Volatile
     private var foldersCacheWxid: String? = null
 
+    /** 当前账号 wxid 缓存：每个 rconversation 更新都会走 loadFolders，避免每次都做反射查询。 */
+    @Volatile
+    private var cachedAccountWxid: String? = null
+
     private val folderMembersCache = ConcurrentHashMap<String, List<String>>()
 
+    /** 文件夹头像回退成员的短缓存：头像绑定是滚动热路径，没必要每次都查一次 SQL。 */
+    private data class AvatarFallbackEntry(val member: String?, val atElapsed: Long)
+
+    private val avatarFallbackCache = ConcurrentHashMap<String, AvatarFallbackEntry>()
     @Volatile
     private var membersByFolder: Map<String, List<String>> = emptyMap()
 
@@ -348,6 +359,23 @@ object ConversationAggregation : ClickableFeature(),
     // member-row writes and debounce a lightweight summary recompute so the homepage folder
     // row tracks its members in real time.
     private const val REFRESH_DEBOUNCE_MS = 250L
+
+    /** onResume 对账的最小间隔：会话多时一次全量对账是十几到上百毫秒，没必要每次回首页都跑。 */
+    private const val RESUME_RECONCILE_MIN_INTERVAL_MS = 30_000L
+
+    /** 文件夹头像回退成员的缓存时长（滚动时同一文件夹会被反复取头像）。 */
+    private const val AVATAR_FALLBACK_TTL_MS = 10_000L
+
+    /** SQL 文件夹对账的最小间隔：成员规则可能跟随未读/时间变化，按窗口节流即可。 */
+    private const val SQL_RECONCILE_MIN_INTERVAL_MS = 15_000L
+
+    /** 上一次对账开始时间（elapsedRealtime），用于 onResume 节流。 */
+    @Volatile
+    private var lastReconcileAt = 0L
+
+    /** 上一次 SQL 规则对账时间，用于消息驱动的对账节流。 */
+    @Volatile
+    private var lastSqlReconcileAt = 0L
     private val REFRESH_TASK_TOKEN = Any()
     private val RECONCILE_TASK_TOKEN = Any()
     private const val SQLITE_BIND_CHUNK_SIZE = 900
@@ -362,7 +390,10 @@ object ConversationAggregation : ClickableFeature(),
     private var refreshHandler: Handler? = null
 
     override fun onEnable() {
-        WeLogger.i(TAG, "onEnable: begin")
+        // Xposed hook 无法卸载；反复开关会让热路径多叠一层。这里记录累计启用次数。
+        // 记录累计启用次数，日志里出现 #2 及以上就说明存在叠加。
+        val enableOrdinal = enableCount.incrementAndGet()
+        WeLogger.i(TAG, "onEnable: begin (#$enableOrdinal)")
         diag("onEnable: begin")
         WeDatabaseListenerApi.addListener(this)
         WeStartActivityApi.addListener(this)
@@ -465,7 +496,9 @@ object ConversationAggregation : ClickableFeature(),
             // 配置按账号隔离：db 变化说明账号已切换，清缓存按新账号重新加载
             foldersCache = null
             foldersCacheWxid = null
+            cachedAccountWxid = null
             folderMembersCache.clear()
+            avatarFallbackCache.clear()
             if (WeDatabaseApi.isReady && isFolderSchemaReady()) {
                 syncFoldersToDatabase()
                 WeConversationApi.reloadConversations()
@@ -486,6 +519,7 @@ object ConversationAggregation : ClickableFeature(),
                 membersByFolder = emptyMap()
                 folderByMember = emptyMap()
                 folderMembersCache.clear()
+                avatarFallbackCache.clear()
             }
             WeConversationApi.reloadConversations()
             WeLogger.i(TAG, "released all folders on disable")
@@ -571,6 +605,7 @@ object ConversationAggregation : ClickableFeature(),
             membersByFolder = emptyMap()
             folderByMember = emptyMap()
             folderMembersCache.clear()
+            avatarFallbackCache.clear()
 
             WeConversationApi.reloadConversations()
             WeLogger.i(TAG, "残留回收: 已释放 $foldedCount 个会话，它们应已回到主页")
@@ -700,6 +735,8 @@ object ConversationAggregation : ClickableFeature(),
         if (table != ConversationTable.NAME) return
         val username = values.getAsString(ConversationTable.USERNAME) ?: return
         if (isFolderId(username)) return  // skip our own folder row writes
+        // 预过滤：只有可能影响归拢摘要的会话才排队，避免为无关会话反复触发刷新。
+        if (!shouldTrackConversation(username)) return
         scheduleRefresh(username)
     }
 
@@ -718,7 +755,28 @@ object ConversationAggregation : ClickableFeature(),
                 whereClause?.contains(ConversationTable.USERNAME, ignoreCase = true) == true
             }
         if (targetUsername != null && isFolderId(targetUsername)) return
+        // 拿不到用户名时保持保守（整夹刷新）；能拿到时先判断是否与归拢相关。
+        if (targetUsername != null && !shouldTrackConversation(targetUsername)) return
         scheduleRefresh(targetUsername)
+    }
+
+    /**
+     * 消息事件预过滤：只有可能改变归拢摘要的会话才值得排队刷新。
+     *
+     * - 手动夹：成员已在反向索引里（成员集合由配置固定，不随消息变化）；
+     * - 预设夹（群聊/公众号）：会话类名命中规则时才需要补成员；
+     * - SQL 夹：规则可依赖任意 rconversation 列，保守保持全量；
+     * - 其余会话（普通好友、未归拢的群）与归拢无关，直接丢弃。
+     */
+    private fun shouldTrackConversation(username: String): Boolean {
+        if (isFolderId(username)) return false
+        if (folderByMember.containsKey(username)) return true
+        val folders = loadFolders()
+        if (folders.isEmpty()) return false
+        if (folders.any { it.type == FolderType.SQL }) return true
+        if (username.endsWith("@chatroom") && folders.any { it.type == FolderType.PRESET_GROUPS }) return true
+        if (username.startsWith("gh_") && folders.any { it.type == FolderType.PRESET_OFFICIALS }) return true
+        return false
     }
 
     private fun scheduleRefresh(username: String?) {
@@ -746,11 +804,17 @@ object ConversationAggregation : ClickableFeature(),
         }
         val refreshAll = refreshAllFolders.getAndSet(false)
 
-        // A custom SQL rule may depend on any rconversation column. Reconcile it before using the
-        // reverse index, because this write may have changed membership rather than just a summary.
-        if (folders.any { it.type == FolderType.SQL } ||
-            changedMembers.any { it !in folderByMember } && folders.any { it.type != FolderType.MANUAL }
-        ) {
+        // SQL 规则可以依赖任意 rconversation 列（未读/时间/标记…），原先每条消息都会触发
+        // 一次全量对账；消息高峰时等于持续扫库。这里改为按窗口节流，窗口内仍按现有成员
+        // 映射刷新摘要，成员集合最多延迟一个窗口。
+        // 预设夹只在遇到「规则可能新纳入」的会话（新群/新公众号）时才对账，保持即时。
+        if (folders.any { it.type == FolderType.SQL }) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastSqlReconcileAt >= SQL_RECONCILE_MIN_INTERVAL_MS) {
+                reconcileFolders(folders)
+                return
+            }
+        } else if (changedMembers.any { it !in folderByMember } && folders.any { it.type != FolderType.MANUAL }) {
             reconcileFolders(folders)
             return
         }
@@ -764,25 +828,48 @@ object ConversationAggregation : ClickableFeature(),
 
         runCatching {
             val startedAt = SystemClock.elapsedRealtime()
+            var summaryChanged = false
             withQueryRewriteSuppressed {
                 if (!isFolderSchemaReady()) return@withQueryRewriteSuppressed
                 val affectedMembers = membersByFolder.filterKeys { it in affectedFolderIds }
+                // 先读当前夹行：摘要没变就不写、不 notify。消息高峰时大部分更新
+                // （非末条消息、非未读变化）都不会改变夹摘要，避免整列表反复重建。
+                val storedRows = readStoredFolderRows()
                 WeDatabaseApi.runBatch {
                     affectedMembers.forEach { (folderId, members) ->
                         reanchorFolderMembers(folderId, members)
                     }
-                    val summaries = readFolderSummaries(affectedMembers)
+                    // reanchor 已把 parentRef 写回，直接按夹聚合，不再绑定成员名单。
+                    val summaries = readFolderSummaries(affectedFolderIds, null, storedRows)
                     affectedFolderIds.forEach { folderId ->
-                        writeFolderSummaryRow(folderId, summaries[folderId] ?: FolderSummary())
+                        val summary = summaries[folderId] ?: FolderSummary()
+                        val stored = storedRows[folderId]
+                        val unchanged = stored != null &&
+                            stored.summary == summary &&
+                            stored.attrFlag == summary.attrFlag &&
+                            (stored.flag and FLAG_TIME_MASK) == (summary.conversationTime and FLAG_TIME_MASK)
+                        if (!unchanged) {
+                            writeFolderSummaryRow(folderId, summary)
+                            summaryChanged = true
+                        }
                     }
                 }
             }
-            WeConversationApi.reloadConversations()
-            WeLogger.d(
-                TAG,
-                "refreshed ${affectedFolderIds.size} folders for ${changedMembers.size} members in " +
-                        "${SystemClock.elapsedRealtime() - startedAt}ms"
-            )
+            if (summaryChanged) WeConversationApi.reloadConversations()
+            // 日志：release 只保留「慢刷新」的 I 级记录；正常刷新仍是 D。
+            // 出现卡顿时，日志里能直接看到刷新涉及的文件夹数、成员数与耗时。
+            val elapsedMs = SystemClock.elapsedRealtime() - startedAt
+            if (elapsedMs >= 50L) {
+                WeLogger.i(
+                    TAG,
+                    "slow refreshed ${affectedFolderIds.size} folders for ${changedMembers.size} members in ${elapsedMs}ms"
+                )
+            } else {
+                WeLogger.d(
+                    TAG,
+                    "refreshed ${affectedFolderIds.size} folders for ${changedMembers.size} members in ${elapsedMs}ms"
+                )
+            }
         }.onFailure {
             WeLogger.e(TAG, "failed to refresh folder summaries", it)
         }
@@ -845,7 +932,10 @@ object ConversationAggregation : ClickableFeature(),
 
     private fun hookMainUiRefresh() {
         MainUI::class.reflekt().firstMethod("onResume").hookAfter {
-            syncFoldersToDatabase()
+            // 配置变更/账号切换会直接调 syncFoldersToDatabase，不受这里节流。
+            if (SystemClock.elapsedRealtime() - lastReconcileAt >= RESUME_RECONCILE_MIN_INTERVAL_MS) {
+                syncFoldersToDatabase()
+            }
         }
     }
 
@@ -1230,11 +1320,11 @@ object ConversationAggregation : ClickableFeature(),
                 if (folderTitleNames().isEmpty()) return@hookAfter
                 val root = result as? ViewGroup ?: return@hookAfter
                 tintMentionLabels(root, "getView")
-                markVirtualRow(root)
+                markVirtualRow(root, "bind-getView")
                 tintFolderTitleByText(root)
                 root.post {
                     tintMentionLabels(root, "getView-post")
-                    markVirtualRow(root)
+                    markVirtualRow(root, "post-getView")
                     tintFolderTitleByText(root)
                 }
             }
@@ -1244,11 +1334,11 @@ object ConversationAggregation : ClickableFeature(),
                 if (folderTitleNames().isEmpty()) return@hookAfter
                 val root = result as? ViewGroup ?: return@hookAfter
                 tintMentionLabels(root, "getView")
-                markVirtualRow(root)
+                markVirtualRow(root, "bind-getView")
                 tintFolderTitleByText(root)
                 root.post {
                     tintMentionLabels(root, "getView-post")
-                    markVirtualRow(root)
+                    markVirtualRow(root, "post-getView")
                     tintFolderTitleByText(root)
                 }
             }
@@ -1531,11 +1621,8 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     /**
-     * 归拢流程的分步诊断。
-     *
-     * 原来直接 `appendText` 到 `/sdcard/.../diag.log`：绕开 WeLogger 的队列与轮转，
-     * debug 包下每次调用都是 UI 线程同步写盘，而且日志页看不到。改走 [WeLogger.d]：
-     * release 不落盘，debug 时与其它日志一起排队、一起轮转，排查时在日志页直接可见。
+     * 归拢流程的分步日志。走 [WeLogger.d]：release 不输出，debug 时与其它日志
+     * 一起排队、一起轮转，排查时在日志页直接可见。
      */
     private fun diag(msg: String) {
         WeLogger.d(TAG, msg)
@@ -1569,55 +1656,109 @@ object ConversationAggregation : ClickableFeature(),
     /** 已 hook dispatchDraw 的 Item 根类（去重） */
     private val hookedItemDrawClasses = java.util.Collections.synchronizedSet(java.util.HashSet<Class<*>>())
 
+    private class MainScanStats {
+        var calls = 0
+        var mainThreadCalls = 0
+        var totalNanos = 0L
+        var maxNanos = 0L
+        var over16ms = 0
+    }
+
+    private val mainScanStats = HashMap<String, MainScanStats>()
+    private var mainScanWindowStartedAt = 0L
+    private var mainScanLastLogAt = 0L
+
+    /** 本进程内 onEnable 的累计次数，用于判断 hook 是否被重复安装。 */
+    private val enableCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 调试统计：汇总绑定、延迟绑定及绘制扫描次数（仅 debug 包输出）。 */
+    private fun recordMainThreadScan(source: String, startedAtNanos: Long) {
+        if (!BuildConfig.DEBUG) return
+        val elapsedNanos = System.nanoTime() - startedAtNanos
+        val now = SystemClock.uptimeMillis()
+        val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+        val heapMb = runCatching {
+            val rt = Runtime.getRuntime()
+            (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024)
+        }.getOrDefault(-1L)
+        val message = synchronized(mainScanStats) {
+            val stats = mainScanStats.getOrPut(source) { MainScanStats() }
+            stats.calls++
+            if (isMainThread) stats.mainThreadCalls++
+            stats.totalNanos += elapsedNanos
+            stats.maxNanos = maxOf(stats.maxNanos, elapsedNanos)
+            if (elapsedNanos >= 16_000_000L) stats.over16ms++
+            if (mainScanWindowStartedAt == 0L) mainScanWindowStartedAt = now
+            val windowElapsed = now - mainScanWindowStartedAt
+            val slowLogDue = elapsedNanos >= 16_000_000L && now - mainScanLastLogAt >= 1_000L
+            if (windowElapsed < 5_000L && !slowLogDue) return@synchronized null
+            val snapshot = mainScanStats.entries.joinToString("; ") { (name, value) ->
+                val totalMs = "%.2f".format(Locale.US, value.totalNanos / 1_000_000.0)
+                val maxMs = "%.2f".format(Locale.US, value.maxNanos / 1_000_000.0)
+                "$name[n=${value.calls}, main=${value.mainThreadCalls}, total=${totalMs}ms, max=${maxMs}ms, over16ms=${value.over16ms}]"
+            }
+            mainScanStats.clear()
+            mainScanWindowStartedAt = now
+            mainScanLastLogAt = now
+            "DIAG main-scan window=${windowElapsed}ms heap=${heapMb}MB $snapshot"
+        }
+        if (message != null) WeLogger.i(TAG, message)
+    }
+
     /**
      * bind 阶段（getView 后）识别归拢虚拟行：找内部 NoMeasuredTextView 摘要控件，
      * 文本含 [有人@我]/[全体]/[N个聊天] 归拢标记即标记该行为虚拟行并记录着色状态。
      * RecyclerView 复用旧 item 时先清 tag（未命中即普通会话）。
      */
-    private fun markVirtualRow(root: ViewGroup) {
+    private fun markVirtualRow(root: ViewGroup, scanSource: String) {
         // 没有归拢文件夹时不可能有归拢行：直接返回，省掉每行两次 View 树 BFS。
         if (folderTitleNames().isEmpty()) return
-        runCatching {
-            val queue = java.util.ArrayDeque<View>()
-            queue.add(root)
-            var summaryTv: TextView? = null
-            var titleTv: TextView? = null
-            var fullText = ""
-            while (queue.isNotEmpty()) {
-                val v = queue.removeFirst()
-                if (v is TextView) {
-                    val t = v.text?.toString().orEmpty()
-                    // 标题：非摘要、含文字（排除未读数角标等纯数字/时间控件）、字号最大的 TextView
-                    if (!isAggSummary(t) && t.any { it.isLetter() } && (titleTv == null || v.textSize > titleTv.textSize)) {
-                        titleTv = v
+        val startedAtNanos = System.nanoTime()
+        try {
+            runCatching {
+                val queue = java.util.ArrayDeque<View>()
+                queue.add(root)
+                var summaryTv: TextView? = null
+                var titleTv: TextView? = null
+                var fullText = ""
+                while (queue.isNotEmpty()) {
+                    val v = queue.removeFirst()
+                    if (v is TextView) {
+                        val t = v.text?.toString().orEmpty()
+                        // 标题：非摘要、含文字（排除未读数角标等纯数字/时间控件）、字号最大的 TextView
+                        if (!isAggSummary(t) && t.any { it.isLetter() } && (titleTv == null || v.textSize > titleTv.textSize)) {
+                            titleTv = v
+                        }
+                        // 归拢摘要标记命中即识别（摘要控件不限于 NoMeasuredTextView）
+                        if (isAggSummary(t) && summaryTv == null) {
+                            summaryTv = v
+                            fullText = t
+                        }
                     }
-                    // 归拢摘要标记命中即识别（摘要控件不限于 NoMeasuredTextView）
-                    if (isAggSummary(t) && summaryTv == null) {
-                        summaryTv = v
-                        fullText = t
-                    }
+                    if (v is ViewGroup) for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i))
                 }
-                if (v is ViewGroup) for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i))
+                if (summaryTv == null && fullText.isEmpty()) {
+                    root.setTag(TAG_KEY_VIRTUAL, null)
+                    root.setTag(TAG_KEY_STATE, null)
+                    root.setTag(TAG_KEY_SUMMARY_TV, null)
+                    root.setTag(TAG_KEY_TITLE_TV, null)
+                    return
+                }
+                val atAll = fullText.contains("[全体]") || fullText.contains("[@全体]")
+                val atMe = fullText.contains("[有人@我]")
+                val chatCount = runCatching {
+                    CHAT_COUNT_REGEX.find(fullText)?.value
+                        ?.trim('[', ']')?.replace("个聊天", "")?.replace("个消息", "")?.toIntOrNull() ?: 0
+                }.getOrDefault(0)
+                root.setTag(TAG_KEY_VIRTUAL, true)
+                root.setTag(TAG_KEY_STATE, MergeUiState(atAll, atMe, fullText.contains("[自己]"), chatCount, MEMBER_PAREN_REGEX.find(fullText)?.value, fullText))
+                root.setTag(TAG_KEY_SUMMARY_TV, summaryTv)
+                root.setTag(TAG_KEY_TITLE_TV, titleTv)
+                root.setTag(TAG_KEY_TITLE_ORIG, titleTv?.currentTextColor)
+                ensureItemDispatchDrawHook(root.javaClass)
             }
-            if (summaryTv == null && fullText.isEmpty()) {
-                root.setTag(TAG_KEY_VIRTUAL, null)
-                root.setTag(TAG_KEY_STATE, null)
-                root.setTag(TAG_KEY_SUMMARY_TV, null)
-                root.setTag(TAG_KEY_TITLE_TV, null)
-                return
-            }
-            val atAll = fullText.contains("[全体]") || fullText.contains("[@全体]")
-            val atMe = fullText.contains("[有人@我]")
-            val chatCount = runCatching {
-                CHAT_COUNT_REGEX.find(fullText)?.value
-                    ?.trim('[', ']')?.replace("个聊天", "")?.replace("个消息", "")?.toIntOrNull() ?: 0
-            }.getOrDefault(0)
-            root.setTag(TAG_KEY_VIRTUAL, true)
-            root.setTag(TAG_KEY_STATE, MergeUiState(atAll, atMe, fullText.contains("[自己]"), chatCount, MEMBER_PAREN_REGEX.find(fullText)?.value, fullText))
-            root.setTag(TAG_KEY_SUMMARY_TV, summaryTv)
-            root.setTag(TAG_KEY_TITLE_TV, titleTv)
-            root.setTag(TAG_KEY_TITLE_ORIG, titleTv?.currentTextColor)
-            ensureItemDispatchDrawHook(root.javaClass)
+        } finally {
+            recordMainThreadScan(scanSource, startedAtNanos)
         }
     }
 
@@ -1627,11 +1768,16 @@ object ConversationAggregation : ClickableFeature(),
         runCatching {
             cls.getMethod("dispatchDraw", android.graphics.Canvas::class.java).hookAfterDirectly {
                 val list = thisObject as? ViewGroup ?: return@hookAfterDirectly
-                runCatching {
-                    for (i in 0 until list.childCount) {
-                        val row = list.getChildAt(i)
-                        if (row is ViewGroup) tintFolderTitleByText(row)
+                val startedAtNanos = System.nanoTime()
+                try {
+                    runCatching {
+                        for (i in 0 until list.childCount) {
+                            val row = list.getChildAt(i)
+                            if (row is ViewGroup) tintFolderTitleByText(row)
+                        }
                     }
+                } finally {
+                    recordMainThreadScan("item-draw", startedAtNanos)
                 }
             }
             diag("ItemDispatchDraw hook: ${cls.name}")
@@ -1652,10 +1798,10 @@ object ConversationAggregation : ClickableFeature(),
         }.getOrNull() ?: return
         val root = itemView as? ViewGroup ?: return
         tintMentionLabels(root, "bind")
-        markVirtualRow(root)
+        markVirtualRow(root, "bind-holder")
         root.post {
             tintMentionLabels(root, "post")
-            markVirtualRow(root)
+            markVirtualRow(root, "post-holder")
         }
     }
 
@@ -1757,21 +1903,33 @@ object ConversationAggregation : ClickableFeature(),
 
     /** Global fallback: tint injected mention/chat-count text wherever a TextView renders it. */
     private fun hookTextViewSetText() {
-        if (methodTextViewSetText.isPlaceholder) return
-        methodTextViewSetText.hookBefore {
-            val a = args ?: return@hookBefore
-            val text = a.getOrNull(0) as? CharSequence ?: return@hookBefore
-            val s0 = text.toString()
-            if (folderTitleNames().contains(s0)) {
-                if (folderTitleEnabled) {
-                a[0] = android.text.SpannableString(s0).apply { setSpan(android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE), 0, s0.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+        // 这个锚点是宽匹配 + allowMultiple，不同设备上 resultIndex=0 可能挑中
+        // abstract/native 方法（如 al1.h.setText(CharSequence)）。LSPosed 不允许 hook 这类方法，
+        // 直接 hookBefore 会抛异常并冒泡中断 onEnable，连下面的基类兜底都跑不到。
+        // 它只是染色增强锚点，跳过它、保留基类兜底即可，任何失败都不拖垮整个功能。
+        if (!methodTextViewSetText.isPlaceholder) {
+            runCatching {
+                val m = methodTextViewSetText.method
+                if (JavaModifier.isAbstract(m.modifiers) || JavaModifier.isNative(m.modifiers)) {
+                    WeLogger.w(TAG, "skip unhookable setText anchor (abstract/native): $m")
+                } else {
+                    m.hookBefore {
+                        val a = args ?: return@hookBefore
+                        val text = a.getOrNull(0) as? CharSequence ?: return@hookBefore
+                        val s0 = text.toString()
+                        if (folderTitleNames().contains(s0)) {
+                            if (folderTitleEnabled) {
+                                a[0] = android.text.SpannableString(s0).apply { setSpan(android.text.style.ForegroundColorSpan(MENTION_TITLE_BLUE), 0, s0.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+                            }
+                            return@hookBefore
+                        }
+                        val tinted = tintMention(s0, (thisObject as? View)?.context)
+                        if (tinted != null) {
+                            a[0] = tinted
+                        }
+                    }
                 }
-                return@hookBefore
-            }
-            val tinted = tintMention(s0, (thisObject as? View)?.context)
-            if (tinted != null) {
-                a[0] = tinted
-            }
+            }.onFailure { WeLogger.w(TAG, "hook setText anchor failed, fallback only", it) }
         }
 
         // 兜底：hook 基类 TextView.setText，覆盖不 override 的 TextView 子类
@@ -1856,11 +2014,14 @@ object ConversationAggregation : ClickableFeature(),
     private fun reconcileFolders(folders: List<ChatFolder>) {
         if (!WeDatabaseApi.isReady) return
         val startedAt = SystemClock.elapsedRealtime()
+        lastReconcileAt = startedAt
+        lastSqlReconcileAt = startedAt
         var databaseChanged = false
         runCatching {
             withQueryRewriteSuppressed {
                 if (!isFolderSchemaReady()) return@withQueryRewriteSuppressed
                 folderMembersCache.clear()
+                avatarFallbackCache.clear()
                 val desiredMembers = resolveOwnedMembers(folders)
                 val desiredOwners = reverseMemberIndex(desiredMembers)
                 val currentOwners = readCurrentMemberOwners()
@@ -1880,7 +2041,7 @@ object ConversationAggregation : ClickableFeature(),
                 }
                 val existingContacts = readFolderContactNames(desiredFolderIds)
                 val existingAvatarRows = readExistingAvatarRows(desiredFolderIds)
-                val summaries = readFolderSummaries(desiredMembers, storedRows)
+                val summaries = readFolderSummaries(desiredFolderIds, desiredMembers, storedRows)
                 val changedSummaries = folders.mapNotNull { folder ->
                     val summary = summaries[folder.id] ?: FolderSummary()
                     val stored = storedRows[folder.id]
@@ -1903,7 +2064,7 @@ object ConversationAggregation : ClickableFeature(),
                     WeDatabaseApi.runBatch {
                         deleteEmptyPlaceholderRows(removedMembers)
                         unbindMembers(removedMembers)
-                        ensureManualMemberRows(folders, changedBindings.keys)
+                        ensureMemberRows(desiredOwners, changedBindings.keys)
                         bindMembers(changedBindings)
                         deleteStoredFolders(removedFolderIds)
 
@@ -1940,6 +2101,8 @@ object ConversationAggregation : ClickableFeature(),
             }
             if (databaseChanged) WeConversationApi.reloadConversations()
         }.onFailure {
+            // 对账失败不占节流窗口，下一次 onResume 立即重试。
+            lastReconcileAt = 0L
             WeLogger.e(TAG, "failed to sync folders", it)
         }
     }
@@ -2123,30 +2286,35 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    private fun ensureManualMemberRows(folders: List<ChatFolder>, changedMembers: Collection<String>) {
+    private fun ensureMemberRows(desiredOwners: Map<String, String>, changedMembers: Collection<String>) {
         val changed = changedMembers.toHashSet()
-        folders.filter { it.type == FolderType.MANUAL }.forEach { folder ->
-            folder.members.asSequence()
-                .filter { it in changed && !isFolderId(it) }
-                .distinct()
-                .chunked(SQLITE_BIND_CHUNK_SIZE / 2)
-                .forEach { chunk ->
-                    val values = chunk.joinToString(",") { "(?, ?, '', '', 0, 0, 0, 0, 0, 0, '', '', 0)" }
-                    val args: Array<Any> = chunk.flatMap { listOf<Any>(it, folder.id) }.toTypedArray()
-                    WeDatabaseApi.execStatement(
-                        """
-                        INSERT OR IGNORE INTO ${ConversationTable.NAME} (
-                            ${ConversationTable.USERNAME}, ${ConversationTable.PARENT_REF}, ${ConversationTable.DIGEST},
-                            ${ConversationTable.DIGEST_USER}, ${ConversationTable.IS_SEND}, ${ConversationTable.STATUS},
-                            ${ConversationTable.CONVERSATION_TIME}, ${ConversationTable.FLAG}, ${ConversationTable.UNREAD_COUNT},
-                            ${ConversationTable.UNREAD_MUTE_COUNT}, ${ConversationTable.CONTENT},
-                            ${ConversationTable.MSG_TYPE}, ${ConversationTable.CHAT_MODE}
-                        ) VALUES $values
-                        """.trimIndent(),
-                        args
-                    )
-                }
-        }
+        // 自动分组（群聊/公众号/SQL）的 folder.members 为空，成员靠 SQL 动态解析；
+        // 必须用解析后的 desiredOwners（成员→文件夹），否则公众号只补到手动分组的行。
+        desiredOwners.entries
+            .asSequence()
+            .filter { (member, _) -> member in changed && !isFolderId(member) }
+            .groupBy({ it.value }, { it.key })
+            .forEach { (folderId, members) ->
+                members.asSequence()
+                    .distinct()
+                    .chunked(SQLITE_BIND_CHUNK_SIZE / 2)
+                    .forEach { chunk ->
+                        val values = chunk.joinToString(",") { "(?, ?, '', '', 0, 0, 0, 0, 0, 0, '', '', 0)" }
+                        val args: Array<Any> = chunk.flatMap { listOf<Any>(it, folderId) }.toTypedArray()
+                        WeDatabaseApi.execStatement(
+                            """
+                            INSERT OR IGNORE INTO ${ConversationTable.NAME} (
+                                ${ConversationTable.USERNAME}, ${ConversationTable.PARENT_REF}, ${ConversationTable.DIGEST},
+                                ${ConversationTable.DIGEST_USER}, ${ConversationTable.IS_SEND}, ${ConversationTable.STATUS},
+                                ${ConversationTable.CONVERSATION_TIME}, ${ConversationTable.FLAG}, ${ConversationTable.UNREAD_COUNT},
+                                ${ConversationTable.UNREAD_MUTE_COUNT}, ${ConversationTable.CONTENT},
+                                ${ConversationTable.MSG_TYPE}, ${ConversationTable.CHAT_MODE}
+                            ) VALUES $values
+                            """.trimIndent(),
+                            args
+                        )
+                    }
+            }
     }
 
     private fun bindMembers(bindings: Map<String, String>) {
@@ -2242,18 +2410,37 @@ object ConversationAggregation : ClickableFeature(),
         )
     }
 
+    /**
+     * 汇总文件夹摘要。
+     *
+     * [membersByFolder] 非空：按「期望成员名单」统计（对账阶段的行可能还没写回 parentRef，
+     * 只能用名单）。
+     * [membersByFolder] 为空：按 rconversation.parentRef 直接统计（刷新阶段，reanchor 已保证
+     * parentRef 写回，不需要再绑定几百个成员参数，也不会因名单过期而漏行）。
+     */
     private fun readFolderSummaries(
-        byFolder: Map<String, List<String>>,
+        folderIds: Set<String>,
+        membersByFolder: Map<String, List<String>>? = null,
         storedRows: Map<String, StoredFolderRow> = emptyMap()
     ): Map<String, FolderSummary> {
-        val ownerByMember = reverseMemberIndex(byFolder)
-        val states = byFolder.mapValuesTo(linkedMapOf()) { SummaryAccumulator() }
-        val members = ownerByMember.keys.toList()
+        val ownerByMember = membersByFolder?.let { reverseMemberIndex(it) }
+        val states = folderIds.associateWithTo(linkedMapOf()) { SummaryAccumulator() }
+        val chunks = if (ownerByMember != null) {
+            ownerByMember.keys.toList().chunked(SQLITE_BIND_CHUNK_SIZE)
+        } else {
+            folderIds.toList().chunked(SQLITE_BIND_CHUNK_SIZE)
+        }
+        val filterColumn = if (ownerByMember != null) {
+            "r.${ConversationTable.USERNAME}"
+        } else {
+            "r.${ConversationTable.PARENT_REF}"
+        }
 
-        members.chunked(SQLITE_BIND_CHUNK_SIZE).forEach { chunk ->
+        chunks.forEach { chunk ->
             WeDatabaseApi.rawQuery(
                 """
-                SELECT r.${ConversationTable.USERNAME}, r.${ConversationTable.DIGEST},
+                SELECT r.${ConversationTable.USERNAME}, r.${ConversationTable.PARENT_REF},
+                       r.${ConversationTable.DIGEST},
                        r.${ConversationTable.DIGEST_USER}, r.${ConversationTable.IS_SEND},
                        r.${ConversationTable.STATUS}, r.${ConversationTable.CONVERSATION_TIME},
                        r.${ConversationTable.UNREAD_COUNT}, r.${ConversationTable.UNREAD_MUTE_COUNT},
@@ -2265,14 +2452,18 @@ object ConversationAggregation : ClickableFeature(),
                 FROM ${ConversationTable.NAME} r
                 LEFT JOIN ${ContactTable.NAME} c
                   ON c.${ContactTable.USERNAME}=r.${ConversationTable.USERNAME}
-                WHERE r.${ConversationTable.USERNAME} IN (${placeholders(chunk.size)})
+                WHERE $filterColumn IN (${placeholders(chunk.size)})
                 """.trimIndent(),
                 chunk.toTypedArray()
             ).use { cursor ->
                 while (cursor.moveToNext()) {
                     val username = cursor.getStringOrEmpty(ConversationTable.USERNAME)
-                    val folderId = ownerByMember[username] ?: continue
-                    val state = states.getValue(folderId)
+                    val folderId = if (ownerByMember != null) {
+                        ownerByMember[username] ?: continue
+                    } else {
+                        cursor.getStringOrEmpty(ConversationTable.PARENT_REF)
+                    }
+                    val state = states[folderId] ?: continue
                     val unread = cursor.getIntOrZero(ConversationTable.UNREAD_COUNT).coerceAtLeast(0)
                     // 微信权威免打扰未读数：lvbuff 解析失败/缺失时兜底判定免打扰，避免免打扰群聊错误显示角标
                     val muteUnread = cursor.getIntOrZero(ConversationTable.UNREAD_MUTE_COUNT).coerceAtLeast(0)
@@ -2639,6 +2830,7 @@ object ConversationAggregation : ClickableFeature(),
                         showToast("已重建文件夹索引")
                     }) { Text("重载") }
                     TextButton(onClick = {
+                        WeLogger.d(TAG, "new-folder button clicked")
                         showCreateFolderDialog(context) {
                             folders = loadFolders()
                         }
@@ -2672,6 +2864,7 @@ object ConversationAggregation : ClickableFeature(),
                 folder = null,
                 onDismiss = onDismiss,
                 onSave = { folder ->
+                    WeLogger.d(TAG, "createFolder onSave name=${folder.name} type=${folder.type}")
                     val currentFolders = loadFolders()
                     saveFolders(currentFolders + folder)
                     onFolderCreated()
@@ -3044,6 +3237,7 @@ object ConversationAggregation : ClickableFeature(),
                 Button(
                     enabled = name.isNotBlank(),
                     onClick = {
+                        WeLogger.d(TAG, "editor confirm clicked name=$name type=$type")
                         val next = ChatFolder(
                             id = folderId,
                             name = name.trim(),
@@ -3063,6 +3257,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun resolveFolderMembers(folder: ChatFolder): List<String> {
+        WeLogger.d(TAG, "resolveFolder id=${folder.id} name=${folder.name} type=${folder.type} manualMembers=${folder.members.size}")
         return when (folder.type) {
             FolderType.MANUAL -> folder.members
             FolderType.PRESET_GROUPS -> {
@@ -3082,7 +3277,9 @@ object ConversationAggregation : ClickableFeature(),
                     val result = WeDatabaseApi.executeQuery(
                         "SELECT r.username FROM rcontact r WHERE r.username LIKE 'gh_%'"
                     )
-                    result.mapNotNull { it["username"]?.toString() }
+                    val members = result.mapNotNull { it["username"]?.toString() }
+                    WeLogger.d(TAG, "preset officials: rcontact gh_ count=${members.size} sample=${members.take(8)}")
+                    members
                 }.getOrElse {
                     WeLogger.e(TAG, "failed to query preset officials", it)
                     emptyList()
@@ -3127,6 +3324,10 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun getFallbackAvatarMember(folderId: String): String? {
+        val now = SystemClock.elapsedRealtime()
+        avatarFallbackCache[folderId]?.let {
+            if (now - it.atElapsed < AVATAR_FALLBACK_TTL_MS) return it.member
+        }
         val folder = folderById(folderId) ?: return null
         val members = getFolderMembers(folder).filterNot(::isFolderId).distinct()
         if (members.isEmpty()) return null
@@ -3134,33 +3335,41 @@ object ConversationAggregation : ClickableFeature(),
         // rconversation.conversationTime on every sent or received message, so the folder
         // borrows the avatar of the chat that last lit up rather than an arbitrary first
         // member. Falls back to the first member when none of them has any message yet.
-        return latestActiveMember(members) ?: members.firstOrNull()
+        val member = latestActiveMember(members) ?: members.firstOrNull()
+        avatarFallbackCache[folderId] = AvatarFallbackEntry(member, now)
+        return member
     }
 
     /** Member with the newest conversationTime (latest sent/received message), or null. */
     private fun latestActiveMember(members: List<String>): String? {
         if (members.isEmpty() || !WeDatabaseApi.isReady) return null
-        return runCatching {
-            // Suppress the container SQL fallback while querying aggregate members directly.
-            withQueryRewriteSuppressed {
-                val placeholders = members.joinToString(",") { "?" }
-                val cursor = WeDatabaseApi.rawQuery(
-                    """
-                    SELECT ${ConversationTable.USERNAME}
-                    FROM ${ConversationTable.NAME}
-                    WHERE ${ConversationTable.USERNAME} IN ($placeholders) AND ${ConversationTable.CONVERSATION_TIME} > 0
-                    ORDER BY ${ConversationTable.CONVERSATION_TIME} DESC
-                    LIMIT 1
-                    """.trimIndent(),
-                    arrayOf(*members.toTypedArray())
-                )
-                cursor.use { c ->
-                    if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        // 计时：文件夹头像回退成员解析是每次头像绑定一条 rawQuery，单独计入扫描统计。
+        val startedAtNanos = System.nanoTime()
+        try {
+            return runCatching {
+                // Suppress the container SQL fallback while querying aggregate members directly.
+                withQueryRewriteSuppressed {
+                    val placeholders = members.joinToString(",") { "?" }
+                    val cursor = WeDatabaseApi.rawQuery(
+                        """
+                        SELECT ${ConversationTable.USERNAME}
+                        FROM ${ConversationTable.NAME}
+                        WHERE ${ConversationTable.USERNAME} IN ($placeholders) AND ${ConversationTable.CONVERSATION_TIME} > 0
+                        ORDER BY ${ConversationTable.CONVERSATION_TIME} DESC
+                        LIMIT 1
+                        """.trimIndent(),
+                        arrayOf(*members.toTypedArray())
+                    )
+                    cursor.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+                    }
                 }
-            }
-        }.onFailure {
-            WeLogger.w(TAG, "failed to resolve latest active member", it)
-        }.getOrNull()
+            }.onFailure {
+                WeLogger.w(TAG, "failed to resolve latest active member", it)
+            }.getOrNull()
+        } finally {
+            recordMainThreadScan("avatar-fallback", startedAtNanos)
+        }
     }
 
     private fun loadFolders(): List<ChatFolder> {
@@ -3198,11 +3407,13 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun saveFoldersTo(file: Path, folders: List<ChatFolder>) {
+        WeLogger.d(TAG, "saveFoldersTo file=$file count=${folders.size} types=${folders.map { it.name + ":" + it.type }}")
         runCatching {
             val raw = DefaultJson.encodeToString(folders)
             file.writeText(raw)
+            WeLogger.d(TAG, "saveFoldersTo OK bytes=${raw.length}")
         }.onFailure {
-            WeLogger.w(TAG, "failed to save folders to $file", it)
+            WeLogger.e(TAG, "saveFoldersTo failed: $file", it)
         }
     }
 
@@ -3211,6 +3422,7 @@ object ConversationAggregation : ClickableFeature(),
         foldersCache = folders
         foldersCacheWxid = currentAccountWxid()
         folderMembersCache.clear()
+        avatarFallbackCache.clear()
         saveFoldersTo(foldersFileFor(foldersCacheWxid), folders)
     }
 

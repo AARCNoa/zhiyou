@@ -42,7 +42,7 @@ object TemporaryCall : ClickableFeature(), WeContactPrefsScreenApi.IContactInfoP
     /** 群通话的「选择成员」页。 */
     private const val SELECT_MEMBER_UI = "com.tencent.mm.voipmp.v2.multitalk.ui.MultiTalkSelectContactUI"
 
-    private const val ITEM_CALL = "wcx_temp_call"
+    private const val ITEM_CALL = "temp_call"
 
     /** 放开上限后返回给微信的值：只要足够大，实际能选多少取决于服务端。 */
     private const val MAX_CALL_MEMBERS = 9999

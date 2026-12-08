@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -22,10 +23,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.AARCNoa.zhiyou.constants.Preferences
 import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.BaseFeature
 import com.AARCNoa.zhiyou.features.core.ClickableFeature
 import com.AARCNoa.zhiyou.features.core.FeaturesProvider
+import com.AARCNoa.zhiyou.features.core.OverlayFeature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
 import com.AARCNoa.zhiyou.preferences.WePrefs
 import com.AARCNoa.zhiyou.ui.icons.OutlinedIcons
@@ -35,6 +38,14 @@ import com.AARCNoa.zhiyou.utils.android.showToast
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
+
+/**
+ * 打开覆盖层类配置界面的入口，由 `MainPagerScreen` 提供。
+ *
+ * 不能把弹窗挂在功能行自己的 `remember` 上：行在 LazyColumn 里，键盘一弹行可能被回收，
+ * 弹窗会跟着消失（表现为「点文本框点不了」）。
+ */
+internal val LocalFeatureOverlayHost = staticCompositionLocalOf<((OverlayFeature) -> Unit)?> { null }
 
 // ---------------------------------------------------------------------------
 //  功能清单的两行：分类行（CategoryRow）与功能开关行（CatRow）
@@ -56,7 +67,7 @@ import top.yukonga.miuix.kmp.basic.Text
  */
 internal val userVisibleFeatures: List<BaseFeature> =
     FeaturesProvider.ALL_HOOK_ITEMS.filter {
-        it !is ApiFeature && it.unavailableReason == null && it.name != "主题商城"
+        it !is ApiFeature && !it.hidden && it.unavailableReason == null && it.name != "主题商城"
     }
 
 /** [userVisibleFeatures] 里真正带开关的项；统计与「已启用」清单都以此为准。 */
@@ -178,6 +189,7 @@ internal fun CatRow(
         onDispose { item.setToggleCompletionCallback(null) }
     }
 
+    val openOverlay = LocalFeatureOverlayHost.current
     fun toggle(requested: Boolean) {
         val unavailable = if (requested) item.unavailableReason else null
         if (unavailable != null) {
@@ -186,6 +198,18 @@ internal fun CatRow(
             return
         }
         if (item.onBeforeToggle(requested, context)) {
+            // 密友总开关默认关闭：用户单独打开某个隐藏面时，把总闸一并补开，
+            // 否则 surfaceOn() 仍会因为总闸关闭而返回 false（开关看着开、实际不生效）。
+            if (requested &&
+                SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in item.categories &&
+                !Preferences.hiddenContactsMasterEnabled
+            ) {
+                Preferences.hiddenContactsMasterEnabled = true
+                // 总闸从关变开时，其它已经显式开启的面也一起启动，不必等下次冷启动。
+                toggleableFeatures
+                    .filter { it !== item && SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in it.categories }
+                    .forEach { runCatching { it.startup() } }
+            }
             WePrefs.putBool(configKey, requested)
             item.isEnabled = requested
             onCheckedChange(requested)
@@ -196,8 +220,9 @@ internal fun CatRow(
         modifier = modifier
             .fillMaxWidth()
             .clickable {
-                if (item is ClickableFeature) {
-                    runCatching { item.onClick(context) }
+                when {
+                    item is OverlayFeature -> openOverlay?.invoke(item)
+                    item is ClickableFeature -> runCatching { item.onClick(context) }
                         .onFailure { WeLogger.e("CatRow", "onClick failed: ${item.name}", it) }
                 }
             }
@@ -212,7 +237,8 @@ internal fun CatRow(
                     fontWeight = FontWeight.SemiBold,
                     color = WxPalette.textPrimary(),
                 )
-                if (item is ClickableFeature) {
+                // OverlayFeature 点击行会打开配置面板，也要给齿轮提示
+                if (item is ClickableFeature || item is OverlayFeature) {
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         imageVector = OutlinedIcons.Settings,

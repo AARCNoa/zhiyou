@@ -49,7 +49,7 @@ object WeLauncher {
                 if (TargetProcesses.isInMain) {
                     runCatching { com.AARCNoa.zhiyou.ai.AiProfileInitializer.recoverInterrupted() }
                 }
-            }, "WCX-ExitReason").apply { isDaemon = true }.start()
+            }, "exit-reason").apply { isDaemon = true }.start()
         }
 
         ParcelableFixer.init()

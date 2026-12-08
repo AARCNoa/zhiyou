@@ -3,7 +3,7 @@ package com.AARCNoa.zhiyou.features.items.chat.panel
 import android.content.Context
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
+import com.AARCNoa.zhiyou.ui.content.TextField
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf

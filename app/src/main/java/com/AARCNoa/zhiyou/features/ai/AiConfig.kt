@@ -106,6 +106,9 @@ object AiConfig {
      */
     const val KEY_MOMENTS_COMMENT = "ai_moments_comment_enabled"
 
+    /** 资料页是否注入「AI 标签 / AI 记忆」入口。默认开；关掉后点头像的资料页不再显示这两项。 */
+    const val KEY_CONTACT_ENTRY = "ai_contact_entry_enabled"
+
     /**
      * 自动回复的静默窗口（秒），默认 8。
      *
@@ -303,6 +306,18 @@ object AiConfig {
         runCatching { WePrefs.putBool(KEY_MOMENTS_COMMENT, enabled) }
             .onFailure { WeLogger.e(TAG, "save moments comment failed", it) }
         WeLogger.i(TAG, "朋友圈帮我评论 -> ${if (enabled) "开" else "关"}")
+    }
+
+    /** 资料页「AI 标签 / AI 记忆」入口是否显示。默认开；关掉后点头像的资料页不再注入这两项。 */
+    val isContactEntryEnabled: Boolean
+        get() = !prefsAvailable || runCatching { WePrefs.getBoolOrDef(KEY_CONTACT_ENTRY, true) }
+            .getOrDefault(true)
+
+    fun setContactEntryEnabled(enabled: Boolean) {
+        if (!prefsAvailable) return
+        runCatching { WePrefs.putBool(KEY_CONTACT_ENTRY, enabled) }
+            .onFailure { WeLogger.e(TAG, "save contact entry failed", it) }
+        WeLogger.i(TAG, "资料页记忆标签入口 -> ${if (enabled) "开" else "关"}")
     }
 
     /** 自动回复静默窗口（秒）。越界值一律夹回 [MIN_REPLY_DELAY_SEC, MAX_REPLY_DELAY_SEC]。 */
@@ -831,6 +846,8 @@ object AiConfig {
         var lastRaw = ""
         var lastError: String? = null
         var parsed: ParsedMessage? = null
+        // 推理模型（o1/o3 等）会直接拒绝 temperature；一旦服务端明确抱怨，后续所有档位都不再带。
+        var omitTemperature = false
 
         var index = 0
         while (index < plans.size) {
@@ -838,6 +855,7 @@ object AiConfig {
             requestBody = buildBody(
                 messages, tools, effectiveTemperature,
                 plan.maxTokens, plan.thinking, plan.effort,
+                includeTemperature = !omitTemperature,
             )
             val http = try {
                 post(requestUrl, requestBody, readTimeoutMs)
@@ -863,6 +881,12 @@ object AiConfig {
                 // 剩下几档带的是同一个值，逐档重试只会多烧请求：直接跳到不带 max_tokens 的最后一档。
                 WeLogger.i(TAG, "服务端不接受 max_tokens=${plan.maxTokens}，本次去掉重试")
                 index = plans.lastIndex
+                continue
+            }
+            if (!omitTemperature && http.code == 400 && mentionsTemperature(http.body)) {
+                // o1/o3 等推理模型不接受 temperature：不换档，原地去掉该字段重试。
+                omitTemperature = true
+                WeLogger.i(TAG, "服务端不接受 temperature=$effectiveTemperature，本次去掉重试")
                 continue
             }
             if (isOptionalParamRejected(http.code, http.body, plan)) {
@@ -919,6 +943,12 @@ object AiConfig {
         return text.contains("max_tokens") || text.contains("max_completion_tokens")
     }
 
+    /** 服务端是否明确在抱怨 `temperature`（o1/o3 等推理模型常见）。 */
+    private fun mentionsTemperature(body: String): Boolean {
+        val text = (extractServerError(body) ?: body).lowercase()
+        return text.contains("temperature")
+    }
+
     /**
      * 服务端是否在抱怨「不认识这次带的思考参数」，而不是别的问题。
      *
@@ -947,6 +977,7 @@ object AiConfig {
         maxTokens: Int,
         thinking: Boolean,
         effort: String?,
+        includeTemperature: Boolean = true,
     ): String = buildJsonObject {
         put("model", model)
         put("messages", buildJsonArray {
@@ -993,7 +1024,7 @@ object AiConfig {
                 })
             }
         })
-        put("temperature", temperature)
+        if (includeTemperature) put("temperature", temperature)
         if (maxTokens > 0) put("max_tokens", maxTokens)
         if (tools != null && tools.isNotEmpty()) {
             put("tools", tools)

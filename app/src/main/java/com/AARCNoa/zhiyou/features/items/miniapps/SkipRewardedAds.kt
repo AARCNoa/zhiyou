@@ -206,7 +206,7 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
     }
 
     private fun dumpSdkFile(path: String, content: String) {
-        // 仅调试包：把即将执行的 SDK 原文落到模块数据目录（/sdcard/Android/data/…/WCX/sdk_dump），
+        // 仅调试包：把即将执行的 SDK 原文落到模块数据目录（/sdcard/Android/data/…/cache/wxastore/sdk_dump），
         // 用于离线分析广告流程。正式包不写，避免每次冷启动多写 3MB。
         if (!BuildConfig.DEBUG) return
         if (!dumpedNames.add(path)) return

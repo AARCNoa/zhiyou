@@ -17,6 +17,14 @@ abstract class SwitchFeature : BaseFeature() {
     open val defaultEnabled: Boolean = false
 
     /**
+     * 内置功能：没有开关、始终生效，也不受历史偏好影响。
+     *
+     * 用于已经收敛到统一入口、不允许用户单独关闭的常驻能力（例如统一防检测）。
+     * 这类功能只在设置页作为说明存在，不渲染 Switch。
+     */
+    open val isBuiltIn: Boolean = false
+
+    /**
      * 开关的「期望状态」：用户显式设置过就用存储值，否则回落到 [defaultEnabled]。
      *
      * 设置 UI 的计数与初始渲染都必须用它。只读 `WePrefs.getBoolOrFalse` 会把「从未点过、
@@ -24,7 +32,7 @@ abstract class SwitchFeature : BaseFeature() {
      * 于是出现「已启用 1 · 共 10 项」但列表里全是关闭。
      */
     val effectiveEnabled: Boolean
-        get() = masterSwitchAllows && WePrefs.getBoolOrDef(name, defaultEnabled)
+        get() = isBuiltIn || (masterSwitchAllows && WePrefs.getBoolOrDef(name, defaultEnabled))
 
     /** 「密友功能」总开关关掉时该分类下所有功能都不生效，与 [startup] 的加载条件保持一致。 */
     private val masterSwitchAllows: Boolean
@@ -84,6 +92,7 @@ abstract class SwitchFeature : BaseFeature() {
 
     /** 在确认弹窗里确认后调用：落库、立即应用新状态，并通知 UI 刷新。 */
     fun applyToggle(newState: Boolean) {
+        if (isBuiltIn) return
         WePrefs.putBool(name, newState)
         isEnabled = newState
         toggleCompletionCallback?.invoke()

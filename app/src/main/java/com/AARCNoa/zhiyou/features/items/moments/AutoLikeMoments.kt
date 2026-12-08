@@ -6,19 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.runtime.Composable
+import com.AARCNoa.zhiyou.ui.content.Switch
+import com.AARCNoa.zhiyou.ui.content.TextField
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +31,11 @@ import com.AARCNoa.zhiyou.ui.content.AlertDialogContent
 import com.AARCNoa.zhiyou.ui.content.Button
 import com.AARCNoa.zhiyou.ui.content.ContactsSelector
 import com.AARCNoa.zhiyou.ui.content.DefaultColumn
+import com.AARCNoa.zhiyou.ui.content.DialogDivider
+import com.AARCNoa.zhiyou.ui.content.DialogRadioRow
+import com.AARCNoa.zhiyou.ui.content.DialogSectionTitle
 import com.AARCNoa.zhiyou.ui.content.TextButton
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
@@ -143,53 +141,41 @@ object AutoLikeMoments : AutoMomentsBase(),
                             headlineContent = { Text(if (useWhitelist) "配置白名单" else "配置黑名单") },
                         )
 
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-                        Text(
-                            text = "操作类型",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                        )
+                        DialogDivider()
+                        DialogSectionTitle("操作类型")
                         Column(Modifier.selectableGroup()) {
-                            ModeRow(
+                            DialogRadioRow(
                                 title = "自动点赞模式",
                                 summary = "浏览或同步朋友圈时, 自动给指定目标点赞",
-                                checked = action == ACTION_LIKE,
+                                selected = action == ACTION_LIKE,
                                 onClick = { action = ACTION_LIKE }
                             )
-                            ModeRow(
+                            DialogRadioRow(
                                 title = "取消点赞模式",
                                 summary = "浏览或同步朋友圈时, 自动取消你已点过的赞",
-                                checked = action == ACTION_UNLIKE,
+                                selected = action == ACTION_UNLIKE,
                                 onClick = { action = ACTION_UNLIKE }
                             )
                         }
 
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-
-                        Text(
-                            text = "运行机制",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
-                        )
+                        DialogDivider()
+                        DialogSectionTitle("运行机制")
                         Column(Modifier.selectableGroup()) {
-                            ModeRow(
+                            DialogRadioRow(
                                 title = "刷到时即时处理",
                                 summary = "仅在滚动浏览朋友圈、视图可见时触发对应操作",
-                                checked = mode == MODE_WHEN_SEEN,
+                                selected = mode == MODE_WHEN_SEEN,
                                 onClick = { mode = MODE_WHEN_SEEN }
                             )
-                            ModeRow(
+                            DialogRadioRow(
                                 title = "本地缓存全量处理",
                                 summary = "自动扫描本地已缓存和后续收到的所有目标朋友圈\n需启用「朋友圈/自动刷新」",
-                                checked = mode == MODE_ALL_LOADED,
+                                selected = mode == MODE_ALL_LOADED,
                                 onClick = { mode = MODE_ALL_LOADED }
                             )
                         }
 
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                        DialogDivider()
 
                         TextField(
                             value = delayInput,
@@ -463,26 +449,4 @@ object AutoLikeMoments : AutoMomentsBase(),
     private var momentsUseWhitelist by WePrefs.prefOption("moments_use_whitelist", true)
     private var momentsWhitelist by WePrefs.prefOption("moments_whitelist", emptySet())
     private var momentsBlacklist by WePrefs.prefOption("moments_blacklist", emptySet())
-}
-
-@Composable
-private fun ModeRow(
-    title: String,
-    summary: String,
-    checked: Boolean,
-    onClick: () -> Unit
-) {
-    ListItem(
-        modifier = Modifier
-            .clickable(onClick = onClick)
-            .fillMaxWidth(),
-        leadingContent = {
-            RadioButton(
-                selected = checked,
-                onClick = null
-            )
-        },
-        supportingContent = { Text(summary) },
-        headlineContent = { Text(title) },
-    )
 }

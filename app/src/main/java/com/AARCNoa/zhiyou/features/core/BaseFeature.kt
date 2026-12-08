@@ -23,6 +23,16 @@ import org.luckypray.dexkit.DexKitBridge
 import java.lang.reflect.Executable
 import kotlin.reflect.KClass
 
+/**
+ * 内置常驻功能：DexKit 锚点未就绪也允许先启动，解析完成后会收到 [onAnchorsResolved]。
+ *
+ * 适用于必须尽早生效、且核心能力有反射兜底的功能（例如统一防检测）：
+ * 解析期间先把能装的装上，解析完成后再补齐依赖 DexKit 的部分，而不是整块等待。
+ */
+interface AlwaysOnFeature {
+    fun onAnchorsResolved()
+}
+
 abstract class BaseFeature {
 
     var name: String = ""
@@ -52,6 +62,15 @@ abstract class BaseFeature {
      */
     open val unavailableReason: String?
         get() = null
+
+    /**
+     * 是否从设置列表中隐藏。
+     *
+     * 用于已经并入「统一防检测」的旧开关：功能对象仍然存在（被统一开关直接调用），
+     * 但不再作为独立开关展示，避免用户重复开启/互相覆盖。
+     */
+    open val hidden: Boolean
+        get() = false
 
     /**
      * 「解析不到、但功能本身有别的实现路径」的锚点说明：key → 为什么可以忽略。

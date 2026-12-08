@@ -449,7 +449,7 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         if (key != PREF_KEY) return false
         val wxId = activity.currentWxId ?: return true
 
-        WeLogger.i(TAG, "profile entry clicked for $wxId, custom=${avatarMap.containsKey(wxId)}")
+        WeLogger.d(TAG, "profile entry clicked for $wxId, custom=${avatarMap.containsKey(wxId)}")
         if (avatarMap.containsKey(wxId)) {
             showContactAvatarDialog(activity, wxId)
         } else {

@@ -1,9 +1,11 @@
 package com.AARCNoa.zhiyou.features.items.contacts.hidecontacts
 
+import com.AARCNoa.zhiyou.constants.Preferences
 import com.AARCNoa.zhiyou.features.api.core.WeConversationApi
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
 import com.AARCNoa.zhiyou.features.items.contacts.HideContacts
+import com.AARCNoa.zhiyou.preferences.WePrefs
 
 /**
  * 隐藏联系人的各个「隐藏面」。
@@ -12,7 +14,9 @@ import com.AARCNoa.zhiyou.features.items.contacts.HideContacts
  * 由 [HideContacts] 统一安装一次，各 Hook 内部用 [HideContacts.surfaceOn] 按面判断——
  * 这样多个开关共用一份 Hook，不会出现「同一个 Hook 被装两遍」的问题。
  *
- * 默认全部开启：升级上来的用户名单还在，行为与之前一致；想单独关掉某个面再关即可。
+ * 默认全部关闭：新用户安装后不应有任何功能自动生效。
+ * 从旧版本升级、且已有隐藏名单的用户，由 [HiddenContactSurfaceMigration] 一次性写回旧默认值，
+ * 保持升级前后的隐藏行为不变。
  */
 
 // ── 主页会话 ────────────────────────────────────────────────────────────────
@@ -23,7 +27,7 @@ import com.AARCNoa.zhiyou.features.items.contacts.HideContacts
     description = "名单内联系人的会话不出现在主页聊天列表；对方发来新消息也保持隐藏（聊天记录不删）",
 )
 object HideConversationSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -36,7 +40,7 @@ object HideConversationSurface : SwitchFeature() {
     description = "名单内联系人不出现在通讯录、新的朋友、标签成员与联系人计数里",
 )
 object HideContactListSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -49,7 +53,7 @@ object HideContactListSurface : SwitchFeature() {
     description = "群成员列表与 @ 选择器里不再出现名单内联系人",
 )
 object HideGroupMemberSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -62,7 +66,7 @@ object HideGroupMemberSurface : SwitchFeature() {
     description = "收藏列表里由名单内联系人发送的内容不再显示",
 )
 object HideFavoriteSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -75,7 +79,7 @@ object HideFavoriteSurface : SwitchFeature() {
     description = "视频号的点赞/评论列表里不再出现名单内联系人",
 )
 object HideFinderLikeSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -88,7 +92,7 @@ object HideFinderLikeSurface : SwitchFeature() {
     description = "全局搜索、群成员搜索、共同群聊建议里不再命中名单内联系人",
 )
 object HideSearchSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -101,7 +105,7 @@ object HideSearchSurface : SwitchFeature() {
     description = "名单内联系人的朋友圈内容、红点与在朋友圈的可见性一起隐藏",
 )
 object HideMomentsSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -112,7 +116,7 @@ object HideMomentsSurface : SwitchFeature() {
     description = "别人朋友圈里由名单内联系人产生的点赞/评论条目不再显示",
 )
 object HideMomentsInlineSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -125,7 +129,7 @@ object HideMomentsInlineSurface : SwitchFeature() {
     description = "名单内联系人的语音/视频来电不弹出，通话记录里也不显示",
 )
 object HideVoipSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -162,7 +166,7 @@ object BlockHiddenProfileSurface : SwitchFeature() {
     description = "新加入名单的联系人自动设为消息免打扰（已隐藏的不重复设置）",
 )
 object MuteHiddenSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -176,7 +180,7 @@ object MuteHiddenSurface : SwitchFeature() {
     description = "通讯录「新的朋友」里名单内联系人的好友申请、头像条与红点都不显示",
 )
 object HideNewFriendsSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -187,7 +191,7 @@ object HideNewFriendsSurface : SwitchFeature() {
     description = "名单内联系人的未读消息不计入主页角标与底部 Tab 数字",
 )
 object HideUnreadSurface : SwitchFeature() {
-    override val defaultEnabled: Boolean = true
+    override val defaultEnabled: Boolean = false
     override fun onEnable() = HideContacts.onSurfaceChanged()
     override fun onDisable() = HideContacts.onSurfaceChanged()
 }
@@ -240,4 +244,48 @@ object TeamSummarySurface : SwitchFeature() {
  */
 internal fun HideContacts.onSurfaceChanged() {
     runCatching { WeConversationApi.reloadConversations() }
+}
+
+/**
+ * 一次性迁移：旧版本这些面是默认开启的，升级后 `defaultEnabled` 改成 false 会把已有名单
+ * 用户的隐藏行为静默关掉。这里只对「已有隐藏名单」的用户把旧默认值写回显式 true。
+ *
+ * 新安装用户名单为空，不会写入任何开关，保持全关。
+ */
+internal object HiddenContactSurfaceMigration {
+
+    private const val MARKER = "hidden_surface_defaults_v1"
+
+    /** 旧版本 `defaultEnabled = true` 的 12 个面。 */
+    private val LEGACY_DEFAULT_ON = listOf(
+        HideContacts.SURFACE_CONVERSATIONS,
+        HideContacts.SURFACE_CONTACTS,
+        HideContacts.SURFACE_GROUP_MEMBERS,
+        HideContacts.SURFACE_FAVORITES,
+        HideContacts.SURFACE_FINDER_LIKE,
+        HideContacts.SURFACE_SEARCH,
+        HideContacts.SURFACE_MOMENTS,
+        HideContacts.SURFACE_MOMENTS_INLINE,
+        HideContacts.SURFACE_VOIP,
+        HideContacts.SURFACE_MUTE,
+        HideContacts.SURFACE_NEW_FRIENDS,
+        HideContacts.SURFACE_UNREAD,
+    )
+
+    fun migrateLegacyDefaults() {
+        val hasHiddenContacts =
+            WePrefs.getStringSetOrDef(HideContacts.KEY_CONTACTS, emptySet()).isNotEmpty()
+        // 总开关从「默认开」改为「默认关」：旧版本有名单且用户从未显式设过总开关的，
+        // 补一条 true，否则升级后整类隐藏会突然失效。用户显式关过的（key 存在且为 false）不动。
+        if (hasHiddenContacts && !WePrefs.containsKey(Preferences.HIDDEN_CONTACTS_MASTER_ENABLED)) {
+            Preferences.hiddenContactsMasterEnabled = true
+        }
+        if (WePrefs.getBoolOrDef(MARKER, false)) return
+        if (hasHiddenContacts) {
+            LEGACY_DEFAULT_ON.forEach { surface ->
+                if (!WePrefs.containsKey(surface)) WePrefs.putBool(surface, true)
+            }
+        }
+        WePrefs.putBool(MARKER, true)
+    }
 }

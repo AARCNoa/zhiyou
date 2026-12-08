@@ -691,8 +691,21 @@ private fun MasterSwitchRow(modifier: Modifier = Modifier) {
         Switch(checked = enabled, onCheckedChange = {
             enabled = it
             Preferences.hiddenContactsMasterEnabled = it
+            // 总开关默认关闭，启动时整类不会加载；这里即时启停，避免用户开完要重启微信才生效。
+            applyHiddenContactsMasterSwitch(it)
         })
     }
+}
+
+/** 密友功能分类总开关：即时启动/停止该分类下所有功能（总开关默认关闭，启动时不会加载）。 */
+private fun applyHiddenContactsMasterSwitch(enabled: Boolean) {
+    toggleableFeatures
+        .filter { SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in it.categories }
+        .forEach { feature ->
+            runCatching {
+                if (enabled) feature.startup() else feature.disable()
+            }
+        }
 }
 
 /** 半屏卡片里的功能清单（点一行进入它所属分类的二级清单）。 */

@@ -141,7 +141,7 @@ internal object WeMessageImageStore {
 
     /**
      * 缓存图片: 让微信把大图从 CDN 下载到它自己的 image2/ 存储 (相当于在聊天里点击图片下载)。
-     * 缓存与下载分离 —— 此方法只负责把图片缓存到微信内部, 不解码也不拷贝到 Download/zhiyou/。
+     * 缓存与下载分离 —— 此方法只负责把图片缓存到微信内部, 不解码也不拷贝到 Download/wxastore/。
      * @return 缓存后大图在微信内部的绝对路径, 失败返回 null
      */
     fun cacheImage(msgSvrId: Long): String? {
@@ -154,8 +154,8 @@ internal object WeMessageImageStore {
     }
 
     /**
-     * 下载图片: 先确保图片已缓存到微信内部, 再进行 WXGF 解码并保存到 Download/zhiyou/。
-     * @return 保存到 Download/zhiyou/ 后的绝对路径, 失败返回 null
+     * 下载图片: 先确保图片已缓存到微信内部, 再进行 WXGF 解码并保存到 Download/wxastore/。
+     * @return 保存到 Download/wxastore/ 后的绝对路径, 失败返回 null
      */
     fun downloadImage(msgSvrId: Long): String? {
         return try {

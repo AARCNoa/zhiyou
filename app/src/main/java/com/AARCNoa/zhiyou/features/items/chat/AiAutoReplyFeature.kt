@@ -82,7 +82,7 @@ object AiAutoReplyFeature : ApiFeature(), WeDatabaseListenerApi.IInsertListener 
         WeDatabaseListenerApi.addListener(this)
         // 开关集合要在后台建：旧索引第一次会触发一次全量重建（读所有档案），
         // 放在消息线程上会把第一条消息卡住好几秒。
-        Thread({ runCatching { AiProfileStore.warmAutoReplySet() } }, "wcx-ai-autoreply-warm").start()
+        Thread({ runCatching { AiProfileStore.warmAutoReplySet() } }, "ai-autoreply-warm").start()
     }
 
     override fun onDisable() {

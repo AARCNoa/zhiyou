@@ -1,7 +1,13 @@
 package com.AARCNoa.zhiyou.features.items.chat
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.ListView
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.core.Animatable
@@ -44,11 +50,11 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
+import com.AARCNoa.zhiyou.ui.content.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -71,6 +77,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import com.AARCNoa.zhiyou.BuildConfig
+import dev.ujhhgtg.reflekt.reflekt
+import dev.ujhhgtg.reflekt.utils.toClassOrNull
 import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.dexkit.dsl.dexMethod
 import com.AARCNoa.zhiyou.features.api.core.WeConversationApi
@@ -109,7 +118,7 @@ import java.lang.reflect.Modifier as JavaModifier
 @Feature(name = "对话分组", categories = ["聊天"], description = "向主页顶部添加 Tab 栏，将对话分组")
 object ConversationGrouping : ClickableFeature(), IResolveDex {
 
-    const val GROUP_PREFIX = "wcxlc_group_"
+    const val GROUP_PREFIX = "chat_group_"
 
     /**
      * 分组 id 的历史前缀（旧品牌时期写入 `conversation_groups.json` 的值）。
@@ -117,7 +126,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
      * 被 `isGroupId` 过滤器滤掉（表现为升级后分组全部消失）。
      * 固定的「全部」tab id（`wekit_group_all`）同样以该前缀开头，一并被升级。
      */
-    private const val LEGACY_GROUP_PREFIX = "wekit_group_"
+    private val LEGACY_GROUP_PREFIXES = listOf("wekit_group_", "wcxlc_group_")
 
     // The fixed "全部" tab. It behaves like a group for ordering purposes — it can be dragged to any
     // position and that position is persisted alongside the real groups — but it can never be
@@ -145,10 +154,26 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     private val groupMembersCache = ConcurrentHashMap<String, List<String>>()
 
     private var headerComposeView: ComposeView? = null
+
+    /** 真正插入会话列表的根 View（触摸隔离层），移除 header 时要用它。 */
+    private var headerRootView: View? = null
     private var headerListHost: Any? = null
+
+    /** 最近一次点击分组标签的 elapsedRealtime，用于识别点击后的程序性位移窗口。 */
+    @Volatile
+    private var lastTabClickAt = 0L
+
+    /** 首页真正的会话列表（RecyclerView），用于分组切换时锚定标签栏位置。 */
+    private var conversationRecyclerView: View? = null
+
+    /** 分组栏在会话 RecyclerView 里的真实 adapter position（正常是 1）。 */
+    private var headerAdapterPosition = 1
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     override fun onEnable() {
         hookConversationListQuery()
+        installListOffsetGuard()
 
         methodOnTabCreate.hookAfter {
             thisObject?.let(::installGroupHeader)
@@ -186,12 +211,13 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     }
 
     private fun removeGroupHeader() {
-        val view = headerComposeView ?: return
+        val view = headerRootView ?: return
         val host = headerListHost ?: return
         // 宿主接口可能不存在；即使移除失败也要丢弃引用，否则后续无法重建分组栏。
         invokeHeaderMethod(host, "removeHeaderView", view)
-        view.disposeComposition()
+        headerComposeView?.disposeComposition()
         headerComposeView = null
+        headerRootView = null
         headerListHost = null
     }
 
@@ -244,8 +270,11 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                             groups = groups,
                             selectedGroupId = selectedGroupId,
                             onTabSelected = { groupId ->
+                                lastTabClickAt = SystemClock.elapsedRealtime()
+                                if (BuildConfig.DEBUG) WeLogger.i(TAG, "tab click: $groupId")
                                 selectedGroupId = groupId
                                 selectTab(groups.find { it.id == groupId })
+                                anchorHeaderPositionSoon()
                             },
                             onCreateGroup = {
                                 showCreateGroupDialog(context) {
@@ -278,7 +307,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                                     selectTab(null)
                                 }
                                 // Force a UI refresh so the tab bar re-renders without the deleted group.
+                                anchorHeaderPosition()
                                 WeConversationApi.reloadConversations()
+                                anchorHeaderPositionSoon()
                                 showToast("已删除「${group.name}」")
                             },
                             onReorder = { orderedIds ->
@@ -294,21 +325,126 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                     }
                 }
             }
-        if (!invokeHeaderMethod(host, "addHeaderView", composeView)) {
+        // 外包一层触摸隔离层（ComposeView 是 final，不能直接子类化）。
+        val headerView = GroupHeaderTouchGuard(context).apply {
+            addView(
+                composeView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        if (!invokeHeaderMethod(host, "addHeaderView", headerView)) {
             // 挂载失败时释放刚创建的 ComposeView，避免它永久脱离视图树。
             composeView.disposeComposition()
             return
         }
         headerComposeView = composeView
+        headerRootView = headerView
         headerListHost = host
+        conversationRecyclerView = findViewByClass(headerView.rootView, "ConversationRecyclerView")
+        headerView.post {
+            val list = conversationRecyclerView ?: return@post
+            childAdapterPosition(list, headerView).takeIf { it >= 0 }?.let { headerAdapterPosition = it }
+        }
         if (hadPredicate) WeConversationApi.reloadConversations()
         WeLogger.i(TAG, "分组栏已插入: ${host.javaClass.name}")
+    }
+
+    /**
+     * 分组切换会改变会话数据。微信的 `setAdapter` 会调用 `setSelectionWithOffset(1)`
+     * 把分组栏锚回 w2；过滤 reload 这条路径不一定走到这次锚定，RecyclerView 就可能
+     * 先按别的位置布局，把「最近」页容器带出来。
+     *
+     * 这里在 reload 前后用同一个 pending position 锚定，确保新数据第一次布局就贴住 w2。
+     * 这是设置正确的布局锚点，不是事后 scrollBy 补偿。
+     */
+    private fun anchorHeaderPositionSoon() {
+        mainHandler.postDelayed({ anchorHeaderPosition() }, 120L)
+        mainHandler.postDelayed({ anchorHeaderPosition() }, 320L)
+    }
+
+    private fun anchorHeaderPosition() {
+        val header = headerRootView ?: return
+        if (!header.isAttachedToWindow) return
+        val list = conversationRecyclerView?.takeIf { it.isAttachedToWindow }
+            ?: findViewByClass(header.rootView, "ConversationRecyclerView")?.also {
+                conversationRecyclerView = it
+            } ?: return
+        if (!list.isAttachedToWindow) return
+        val pos = childAdapterPosition(list, header).takeIf { it >= 0 } ?: headerAdapterPosition
+        headerAdapterPosition = pos
+        // 关键：即使当前 top 正常也要设置 pending position。
+        // reload 后的瞬时布局会被 onScrolled 当成下拉位移；提前把“分组栏在 w2”
+        // 设为锚点，下一帧按新数据布局时就不会出现那一段位移。
+        runCatching {
+            list.javaClass.getMethod("setSelectionWithOffset", Integer.TYPE).invoke(list, pos)
+            if (BuildConfig.DEBUG) WeLogger.i(TAG, "锚定分组栏：pos=$pos")
+        }.onFailure { WeLogger.w(TAG, "锚定分组栏失败", it) }
+    }
+
+    private fun childAdapterPosition(list: View, child: View): Int = runCatching {
+        list.javaClass.getMethod("getChildAdapterPosition", View::class.java)
+            .invoke(list, child) as? Int ?: -1
+    }.getOrDefault(-1)
+
+    /**
+     * 点分组标签后 700ms 内，微信会把“程序性重新布局”算出的 pull offset
+     * 通过 `LayoutManager.offsetChildrenVertical(+dy)` 直接套到会话列表的所有 child 上，
+     * 把分组栏整体推下去。这里只拦会话列表自己的、正值 offset：
+     * 正常手指滚动产生的是负值，不受影响。
+     */
+    private fun installListOffsetGuard() {
+        val lm = runCatching {
+            "androidx.recyclerview.widget.RecyclerView\$LayoutManager".toClassOrNull()
+        }.getOrNull() ?: run {
+            if (BuildConfig.DEBUG) {
+                WeLogger.w(TAG, "找不到 RecyclerView.LayoutManager，跳过分组栏位移保护")
+            }
+            return
+        }
+        runCatching {
+            lm.reflekt().firstMethod {
+                name = "offsetChildrenVertical"
+                parameterCount = 1
+            }.hookBefore {
+                val dy = args.getOrNull(0) as? Int ?: return@hookBefore
+                if (dy <= 0 || !isRecentTabClick()) return@hookBefore
+                val rv = conversationRecyclerView ?: return@hookBefore
+                val ownLm = runCatching {
+                    rv.javaClass.getMethod("getLayoutManager").invoke(rv)
+                }.getOrNull()
+                if (ownLm == null || thisObject !== ownLm) return@hookBefore
+                if (BuildConfig.DEBUG) {
+                    WeLogger.i(TAG, "offsetChildrenVertical($dy) 在标签点击窗口内，已跳过")
+                }
+                result = null
+            }
+        }.onFailure { WeLogger.w(TAG, "hook offsetChildrenVertical 失败", it) }
+    }
+
+    private fun findViewByClass(root: View?, part: String): View? {
+        if (root == null) return null
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val v = queue.removeFirst()
+            if (v.javaClass.name.contains(part)) return v
+            if (v is ViewGroup) for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i))
+        }
+        return null
+    }
+
+    private fun isRecentTabClick(): Boolean {
+        val at = lastTabClickAt
+        return at != 0L && SystemClock.elapsedRealtime() - at <= 700L
     }
 
     override fun onDisable() {
         // Clear the active predicate so the conversation list shows all conversations.
         activePredicate = null
-        // Remove the tab bar header view from the ListView to clean up the UI.
+        // Remove the tab bar header view from the conversation list.
         // Must run on the UI thread since it manipulates the View hierarchy.
         runOnUiThread {
             removeGroupHeader()
@@ -316,6 +452,9 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         // Invalidate the cache so loadGroups re-reads from disk next time.
         groupsCache = null
         groupMembersCache.clear()
+        conversationRecyclerView = null
+        headerAdapterPosition = 1
+        lastTabClickAt = 0L
         // Reload the conversation list to reflect the removed filter.
         WeConversationApi.reloadConversations()
     }
@@ -436,6 +575,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         }
         // No DB writes: reloadConversations re-runs the list query on the main thread, and our
         // query hook injects the new filter, so the visible rows change without touching any row.
+        //
+        // 先把“分组栏在 w2”的 pending position 设置好，再 reload：
+        // 新数据第一次布局就会以分组栏为锚点，不会出现那一段程序性位移。
+        anchorHeaderPosition()
         WeConversationApi.reloadConversations()
     }
 
@@ -1350,9 +1493,10 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
                 // 旧品牌时期写入的 id 前缀（wekit_group_*）必须先升级为新前缀，
                 // 否则下一行的 isGroupId 判定失败，用户已存的分组会被整批滤掉。
                 .map { group ->
-                    if (group.id.startsWith(LEGACY_GROUP_PREFIX)) {
+                    val legacy = LEGACY_GROUP_PREFIXES.firstOrNull { group.id.startsWith(it) }
+                    if (legacy != null) {
                         migratedLegacyPrefix = true
-                        group.copy(id = GROUP_PREFIX + group.id.removePrefix(LEGACY_GROUP_PREFIX))
+                        group.copy(id = GROUP_PREFIX + group.id.removePrefix(legacy))
                     } else {
                         group
                     }
@@ -1423,4 +1567,24 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
         val selectFields: String = "",
         val whereClause: String = ""
     )
+}
+
+/**
+ * 分组栏的触摸隔离层：
+ * - DOWN 时禁止父级拦截，避免点标签/长按菜单被会话列表当成拖动；
+ * - 点在 tab 之间的空白处时 Compose 不消费事件，这里兜底吃掉，避免落到列表。
+ *
+ * 「最近」页误开不是触摸引起的，由 [ConversationGrouping.installListOffsetGuard] 处理。
+ */
+private class GroupHeaderTouchGuard(context: Context) : FrameLayout(context) {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> parent?.requestDisallowInterceptTouchEvent(true)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean = true
 }

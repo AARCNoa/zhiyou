@@ -2,9 +2,11 @@ package com.AARCNoa.zhiyou.utils.crash
 
 import android.app.ActivityManager
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Debug
 import android.os.Process
 import com.AARCNoa.zhiyou.utils.WeLogger
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,7 +26,8 @@ object ProcessTimeline {
 
     private const val TAG = "ProcessTimeline"
 
-    private const val PREFS = "wcx_proc_timeline"
+    private const val PREFS = "mm_proc_timeline"
+    private const val LEGACY_PREFS = "wcx_proc_timeline"
     private const val KEY_LINES = "lines"
     private const val KEY_DAY = "day"
     private const val KEY_DAY_COUNT = "day_count"
@@ -32,6 +35,23 @@ object ProcessTimeline {
     private const val MAX_RECORDS = 60
 
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault())
+
+    /**
+     * 旧文件名 `wcx_proc_timeline` 是模块存在性痕迹：首次读取时直接把旧 xml 改名成中性名，
+     * 保留历史记录的同时不在 shared_prefs 里留下品牌目录。
+     */
+    private fun prefsOf(context: Context): SharedPreferences {
+        runCatching {
+            val dir = File(context.applicationInfo.dataDir, "shared_prefs")
+            val legacy = File(dir, "$LEGACY_PREFS.xml")
+            if (!legacy.exists()) return@runCatching
+            val target = File(dir, "$PREFS.xml")
+            if (!target.exists()) legacy.renameTo(target)
+            legacy.delete()
+            File(dir, "$LEGACY_PREFS.xml.bak").delete()
+        }
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    }
 
     /** 模块加载时调用：记录本次启动。 */
     fun recordStartup(context: Context) {
@@ -48,7 +68,7 @@ object ProcessTimeline {
                 "｜" + processName +
                 "｜" + if (pssMb > 0) pssMb.toString() + "MB" else "?"
 
-            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val prefs = prefsOf(context)
             val old = prefs.getString(KEY_LINES, "").orEmpty()
             val lines = (old.split('\n').filter { it.isNotBlank() } + line)
                 .takeLast(MAX_RECORDS)
@@ -68,14 +88,14 @@ object ProcessTimeline {
 
     /** 今日（按自然日）记录到的进程启动次数。 */
     fun todayStartCount(context: Context): Int = runCatching {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val prefs = prefsOf(context)
         val today = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
         if (prefs.getString(KEY_DAY, "") != today) 0 else prefs.getInt(KEY_DAY_COUNT, 0)
     }.getOrDefault(0)
 
     /** 最近 n 条启动记录（新的在前）。 */
     fun recent(context: Context, n: Int = 5): List<String> = runCatching {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        prefsOf(context)
             .getString(KEY_LINES, "").orEmpty()
             .split('\n').filter { it.isNotBlank() }
             .takeLast(n)

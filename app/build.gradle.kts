@@ -28,12 +28,15 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
-        // TAG 是**内部标识**：日志 tag、数据目录（/sdcard/.../WCX）、Intent extra key 都用它。
+        // TAG 是**内部标识**：Intent extra key / 旧数据目录迁移都用它。
         // 改名会迁移整个数据目录并丢掉已有 dex 缓存，所以品牌改名只走 BRAND，不动 TAG。
         buildConfigField("String", "TAG", "\"WCX\"")
+        // LOG_TAG 只给 logcat 与文件日志使用，故意与 TAG 解耦：
+        // logcat 是对外可见面，不能出现模块品牌；文件日志解析用通用正则，不依赖具体值。
+        buildConfigField("String", "LOG_TAG", "\"MM\"")
         // BRAND 是**对外显示名**：标题、设置入口、关于页等所有用户可见处一律用它。
         buildConfigField("String", "BRAND", "\"知友\"")
         buildConfigField("boolean", "BEAUTIFY_ENABLED", "true")
@@ -136,7 +139,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // 用户要求：release 永远使用固定签名，禁止回退 debug keystore
+            // release 永远使用固定签名，禁止回退 debug keystore
             // （避免产出无法覆盖安装的包）。未找到固定签名时不设 signingConfig
             // （产物未签名），并由 CI 的「Verify APK signatures」步骤兜底拦下。
             if (foundKeystore) {

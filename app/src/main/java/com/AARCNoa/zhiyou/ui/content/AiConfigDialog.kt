@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,11 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import com.AARCNoa.zhiyou.ui.content.OutlinedTextField
+import com.AARCNoa.zhiyou.ui.content.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -50,7 +47,6 @@ import kotlinx.coroutines.withContext
  * 保存规则（用户明确要求）：先做真实连通性校验，**校验通过才落库**并标记为已激活；
  * 校验失败只把原因显示在对话框里，不覆盖已有配置、不改动已经生效的状态。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AiConfigDialogContent(
     onDismiss: () -> Unit,
@@ -67,25 +63,17 @@ fun AiConfigDialogContent(
     var recognizeImages by remember { mutableStateOf(AiConfig.recognizeImages) }
 
     var models by remember { mutableStateOf<List<String>>(emptyList()) }
+    var modelsExpanded by remember { mutableStateOf(false) }
     var loadingModels by remember { mutableStateOf(false) }
     var verifying by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
     val scope = rememberCoroutineScope()
     val status = AiConfig.status
+    val canReadModels = !loadingModels && url.isNotBlank() && key.isNotBlank()
 
-    // 打开时如果配置齐全，先拉一次模型列表（不消耗 token），方便直接挑模型。
-    LaunchedEffect(Unit) {
-        if (url.isNotBlank() && key.isNotBlank()) {
-            loadingModels = true
-            val result = withContext(Dispatchers.IO) { AiConfig.fetchModels(url, key) }
-            loadingModels = false
-            if (result.ok) models = result.models
-        }
-    }
-
-    fun runFetchModels() {
-        if (loadingModels || url.isBlank() || key.isBlank()) return
+    fun runFetchModels(showResultToast: Boolean = true) {
+        if (!canReadModels) return
         loadingModels = true
         error = null
         scope.launch(Dispatchers.IO) {
@@ -94,13 +82,19 @@ fun AiConfigDialogContent(
                 loadingModels = false
                 if (result.ok) {
                     models = result.models
-                    if (model.isBlank()) model = result.models.firstOrNull().orEmpty()
-                    showToast("已获取 ${result.models.size} 个可用模型")
-                } else {
+                    model = result.models.first()
+                    modelsExpanded = false
+                    if (showResultToast) showToast("已获取 ${result.models.size} 个可用模型")
+                } else if (showResultToast) {
                     error = result.message
                 }
             }
         }
+    }
+
+    // 打开时如果配置齐全，先拉一次模型列表（不消耗 token），方便直接挑模型。
+    LaunchedEffect(Unit) {
+        runFetchModels(showResultToast = false)
     }
 
     fun runVerifyAndSave() {
@@ -159,13 +153,76 @@ fun AiConfigDialogContent(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = model,
-                    onValueChange = { model = it; error = null },
-                    label = { Text("模型名称") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (loadingModels) "读取中…" else "读取可用模型",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (canReadModels) WxPalette.Accent else WxPalette.textSecondary(),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = canReadModels) { runFetchModels() }
+                                .padding(vertical = 4.dp),
+                        )
+                        if (models.isNotEmpty()) {
+                            Text(
+                                text = "共 ${models.size} 个",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = WxPalette.textSecondary(),
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = model,
+                        onValueChange = { model = it; error = null },
+                        label = { Text("模型名称") },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (models.isNotEmpty()) {
+                                Icon(
+                                    imageVector = if (modelsExpanded) OutlinedIcons.Expand_less else OutlinedIcons.Expand_more,
+                                    contentDescription = if (modelsExpanded) "收起模型列表" else "展开模型列表",
+                                    tint = WxPalette.textSecondary(),
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable { modelsExpanded = !modelsExpanded }
+                                        .padding(4.dp),
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (modelsExpanded && models.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(WxPalette.insetSurface()),
+                        ) {
+                            models.forEach { candidate ->
+                                Text(
+                                    text = candidate,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (candidate == model) WxPalette.Accent else WxPalette.textPrimary(),
+                                    fontWeight = if (candidate == model) FontWeight.Medium else FontWeight.Normal,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            model = candidate
+                                            modelsExpanded = false
+                                            error = null
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // 深度思考是本地开关：切换即时生效，不需要重新校验接口。常用，放在高级外面。
                 Row(
@@ -301,51 +358,12 @@ fun AiConfigDialogContent(
                     }
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    TextButton(
-                        onClick = { runFetchModels() },
-                        enabled = !loadingModels && url.isNotBlank() && key.isNotBlank(),
-                    ) {
-                        Text(if (loadingModels) "读取中…" else "读取可用模型")
-                    }
-                    if (models.isNotEmpty()) {
-                        Text(
-                            "共 ${models.size} 个",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = WxPalette.textSecondary(),
-                        )
-                    }
-                }
-
                 error?.let { message ->
                     Text(
                         text = message,
                         style = MaterialTheme.typography.bodySmall,
                         color = WxPalette.Danger,
                     )
-                }
-
-                if (models.isNotEmpty()) {
-                    Text(
-                        "可用模型",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = WxPalette.textSecondary(),
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        models.forEach { candidate ->
-                            FilterChip(
-                                selected = candidate == model,
-                                onClick = { model = candidate; error = null },
-                                label = { Text(candidate) },
-                            )
-                        }
-                    }
                 }
 
                 if (status.configured) {

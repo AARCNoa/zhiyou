@@ -22,7 +22,7 @@ import kotlin.math.min
 
 object WeLogger {
 
-    private const val TAG = BuildConfig.TAG
+    private const val TAG = BuildConfig.LOG_TAG
 
     private const val CHUNK_SIZE = 4000
     // A single verbose packet/database dump must not enqueue hundreds of thousands of chars.
@@ -36,8 +36,12 @@ object WeLogger {
     private const val BATCH_SIZE = 64
     private const val FLUSH_TIMEOUT_MILLIS = 3000L
 
+    /** 日志文件名不带模块品牌；旧版 `wcx-` 前缀仍被正则兼容，启动迁移会改名。 */
+    private const val LOG_PREFIX = "log-"
+
     private val timestampFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
     private val dateFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd")
+    private val logFileRegex = Regex("""(?:wcx-|log-)(\d{4}-\d{2}-\d{2})(?:-\d{13}(?:-\d+)?)?\.log""")
 
     private sealed interface WriteTask {
         data class Record(
@@ -62,7 +66,7 @@ object WeLogger {
      */
     private val writeQueue = ArrayBlockingQueue<WriteTask>(QUEUE_CAPACITY, true)
     private val droppedRecords = AtomicLong()
-    private val writerThread = Thread(::runWriter, "WCX-Logger").apply {
+    private val writerThread = Thread(::runWriter, "log-writer").apply {
         isDaemon = true
         start()
     }
@@ -78,12 +82,10 @@ object WeLogger {
         if (writer != null && currentLogDate == logDate) return writer
 
         closeWriter()
-        val logsDir = runCatching {
-            (KnownPaths.moduleData / "logs").createDirsSafe()
-        }.getOrNull() ?: return null
+        val logsDir = runCatching { KnownPaths.logsDir }.getOrNull() ?: return null
 
         pruneLogs(logsDir)
-        val logPath = logsDir / "wcx-${dateFmt.format(logDate)}.log"
+        val logPath = logsDir / "$LOG_PREFIX${dateFmt.format(logDate)}.log"
         return runCatching {
             BufferedWriter(
                 OutputStreamWriter(
@@ -120,10 +122,10 @@ object WeLogger {
             runCatching {
                 if (Files.exists(oldPath) && Files.size(oldPath) > 0L) {
                     val dir = oldPath.parent
-                    var rotated = dir.resolve("wcx-${dateFmt.format(oldDate)}-${System.currentTimeMillis()}.log")
+                    var rotated = dir.resolve("$LOG_PREFIX${dateFmt.format(oldDate)}-${System.currentTimeMillis()}.log")
                     var suffix = 1
                     while (Files.exists(rotated)) {
-                        rotated = dir.resolve("wcx-${dateFmt.format(oldDate)}-${System.currentTimeMillis()}-$suffix.log")
+                        rotated = dir.resolve("$LOG_PREFIX${dateFmt.format(oldDate)}-${System.currentTimeMillis()}-$suffix.log")
                         suffix++
                     }
                     Files.move(oldPath, rotated, StandardCopyOption.REPLACE_EXISTING)
@@ -136,7 +138,6 @@ object WeLogger {
     private fun pruneLogs(logsDir: java.nio.file.Path) {
         runCatching {
             val thresholdDate = LocalDate.now().minusDays(MAX_LOG_AGE_DAYS)
-            val logFileRegex = Regex("""wcx-(\d{4}-\d{2}-\d{2})(?:-\d{13}(?:-\d+)?)?\.log""")
             val files = logsDir.toFile().listFiles()
                 ?.filter { it.isFile && logFileRegex.matches(it.name) }
                 ?.toMutableList()
@@ -168,9 +169,8 @@ object WeLogger {
         closeWriter()
         droppedRecords.set(0L)
         val dir = logsDir ?: return
-        val regex = Regex("""wcx-\d{4}-\d{2}-\d{2}(?:-\d{13}(?:-\d+)?)?\.log""")
         runCatching {
-            dir.toFile().listFiles()?.filter { it.isFile && regex.matches(it.name) }?.forEach { it.delete() }
+            dir.toFile().listFiles()?.filter { it.isFile && logFileRegex.matches(it.name) }?.forEach { it.delete() }
         }
     }
 
@@ -338,7 +338,7 @@ object WeLogger {
 
     /** The directory run logs are written to (`moduleData/logs`), created on first access. */
     val logsDir: java.nio.file.Path?
-        get() = runCatching { (KnownPaths.moduleData / "logs").createDirsSafe() }.getOrNull()
+        get() = runCatching { KnownPaths.logsDir }.getOrNull()
 
     /**
      * All run-log segments (current daily file plus rotated size-limited segments), newest first.
@@ -348,10 +348,9 @@ object WeLogger {
         get() {
             flush()
             val dir = logsDir ?: return emptyList()
-            val regex = Regex("""wcx-\d{4}-\d{2}-\d{2}(?:-\d{13}(?:-\d+)?)?\.log""")
             return runCatching {
                 dir.toFile().listFiles()
-                    ?.filter { it.isFile && regex.matches(it.name) }
+                    ?.filter { it.isFile && logFileRegex.matches(it.name) }
                     ?.sortedByDescending { it.lastModified() }
                     ?.map { it.toPath() }
                     ?: emptyList()

@@ -1,10 +1,18 @@
 package com.AARCNoa.zhiyou.features.items.voip
 
+import android.app.Dialog
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import android.widget.Toast
+import com.AARCNoa.zhiyou.BuildConfig
+import dev.ujhhgtg.reflekt.reflekt
 import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.dexkit.dsl.DexMethodDelegate
 import com.AARCNoa.zhiyou.dexkit.dsl.dexMethod
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
+import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.WeLogger
 import java.lang.reflect.Method
 
@@ -79,6 +87,87 @@ object RemoveLimitsDuringCalls : SwitchFeature(), IResolveDex {
         if (hooked == 0) {
             WeLogger.w(TAG, "一个都没 hook 上，功能不会生效（微信可能改了这个类的日志串）")
         }
+        installVoipEventSpoof()
+        installCallProbe()
+    }
+
+    /**
+     * `sq.g` 在语音消息点击时先读 `VoipCheckIsDeviceUsingEvent`：
+     * `b10.c` 为 true 就显示「正在语音/视频通话，可稍后再试」并终止。
+     * 这里只针对该事件清掉 b/c，不影响其它事件。
+     */
+    private fun installVoipEventSpoof() {
+        runCatching {
+            val cl = HostInfo.application.classLoader
+            val iEvent = cl.loadClass("com.tencent.mm.sdk.event.IEvent")
+            iEvent.reflekt()
+                .firstMethod {
+                    name = "e"
+                    parameterCount = 0
+                }.hookAfter {
+                    if (thisObject.javaClass.name !=
+                        "com.tencent.mm.autogen.events.VoipCheckIsDeviceUsingEvent"
+                    ) {
+                        return@hookAfter
+                    }
+                    val b10 = thisObject.reflekt()
+                        .firstField { name = "g" }
+                        .get() ?: return@hookAfter
+                    b10.reflekt().firstField { name = "b" }.set(false)
+                    b10.reflekt().firstField { name = "c" }.set(false)
+                }
+            WeLogger.i(TAG, "VoipCheckIsDeviceUsingEvent spoof installed")
+        }.onFailure { WeLogger.w(TAG, "VoipCheck event spoof failed", it) }
+    }
+
+    /**
+     * Debug 专用：记录含「通话/语音/稍后/无法」的 Toast 与 Dialog 调用栈，
+     * 用来定位仍未覆盖的拦截入口。Release 不会安装。
+     */
+    private fun installCallProbe() {
+        if (!BuildConfig.DEBUG) return
+        runCatching {
+            Toast::class.reflekt()
+                .firstMethod {
+                    name = "show"
+                    parameterCount = 0
+                }.hookBefore {
+                    val toast = thisObject as? Toast ?: return@hookBefore
+                    val text = extractToastText(toast)
+                    if (text.contains("通话") || text.contains("语音") ||
+                        text.contains("稍后") || text.contains("无法")
+                    ) {
+                        WeLogger.w("CallProbe", "toast: $text\n${WeLogger.currentStackTrace}")
+                    }
+                }
+        }.onFailure { WeLogger.w(TAG, "Toast probe failed", it) }
+
+        runCatching {
+            Dialog::class.reflekt()
+                .firstMethod {
+                    name = "show"
+                    parameterCount = 0
+                }.hookBefore {
+                    val dialog = thisObject as? Dialog ?: return@hookBefore
+                    WeLogger.w(
+                        "CallProbe",
+                        "dialog: ${dialog.javaClass.name}\n${WeLogger.currentStackTrace}"
+                    )
+                }
+        }.onFailure { WeLogger.w(TAG, "Dialog probe failed", it) }
+    }
+
+    private fun extractToastText(toast: Toast): String {
+        val root = runCatching { toast.view }.getOrNull() ?: return ""
+        val out = StringBuilder()
+        fun walk(view: View?) {
+            when (view) {
+                is TextView -> out.append(view.text).append(' ')
+                is ViewGroup -> for (i in 0 until view.childCount) walk(view.getChildAt(i))
+            }
+        }
+        walk(root)
+        return out.toString().trim()
     }
 
     /**
@@ -95,6 +184,11 @@ object RemoveLimitsDuringCalls : SwitchFeature(), IResolveDex {
         "checkAppBrandVoiceUsingAndShowToast" to methodCheckAppBrandVoiceUsing2,
         "checkAppBrandCameraUsing" to methodCheckAppBrandCameraUsing,
         "checkAppBrandCameraUsingAndShowToast" to methodCheckAppBrandCameraUsing2,
+        // 聊天语音/语音输入前的「通话中，无法使用此功能」检查。
+        // 3200 是 sr.b.z(Context)，不走 isVoiceUsing/isMultiTalking 那组锚点。
+        "checkInCall" to methodCheckInCall,
+        // 视频号直播跳转的「语音通话中，请稍后再试」检查（Finder.LiveJumpChecker）。
+        "finderLiveCallState" to methodFinderLiveCallState,
         // 老版本微信（8.0.7x 早期）才有的几个占用检查，新版本已删除，允许失败。
         "checkDeviceUsing" to methodCheckDeviceUsing,
         "checkAudioDeviceUsing" to methodCheckAudioDeviceUsing,
@@ -167,6 +261,40 @@ object RemoveLimitsDuringCalls : SwitchFeature(), IResolveDex {
         matcher {
             usingEqStrings(OC, "checkAppBrandCameraUsingAndShowToast isVoiceUsing:%b, isCameraUsing:%b")
             returnType = "boolean"
+        }
+    }
+
+    /**
+     * `sr.b.z(Context)Z`（3200）：调用 n5.Jj() 判断是否在通话中，
+     * 是则弹「通话中，无法使用此功能」(0x7f100acd) 并返回 true。
+     * 用类日志串 + 资源 ID + 参数个数定位，不绑定混淆方法名。
+     */
+    private val methodCheckInCall by dexMethod(allowFailure = true) {
+        matcher {
+            // z(Context) 本身不打 MicroMsg.DeviceOccupy 日志，只引用资源 ID，
+            // 因此不能加 usingEqStrings(OC)，否则会漏掉。
+            usingNumbers(2131757773)
+            paramCount = 1
+            returnType = "boolean"
+        }
+    }
+
+    /**
+     * 系统通话/音频模式判断：Finder 直播跳转（3200 `fs2.ba.d` / 3220 `br2.ba.d`）
+     * 命中后弹「语音通话中，请稍后再试」并终止跳转。
+     *
+     * 3200 的 `qj5.k.Ij()Z` 通过反射 `com/tencent/mm/telephony/feature/TelephonyFeatureService`
+     * 取 call state；3220 的 `li5.k.Fj()Z` 改成直接反射 TelephonyManager.getCallState，
+     * 该字符串在 3220 的 18 个 dex 里已完全不存在（实测 0 命中），旧锚点必然失效。
+     * 两者唯一的稳定共同点：零参 boolean，且都读取 TelephonyManager 与 AudioManager
+     * 两个静态字段（3200/3220 各自形状扫描都只有 1 个候选）。
+     */
+    private val methodFinderLiveCallState by dexMethod(allowMultiple = true, allowFailure = true) {
+        matcher {
+            paramCount = 0
+            returnType = "boolean"
+            addUsingField { type(android.telephony.TelephonyManager::class.java) }
+            addUsingField { type(android.media.AudioManager::class.java) }
         }
     }
 

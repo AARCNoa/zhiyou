@@ -7,7 +7,7 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
-import androidx.compose.material3.ListItem
+import com.AARCNoa.zhiyou.ui.utils.ListItem
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -76,6 +76,10 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     @Volatile
     private var appliedGapPx = -1
 
+    /** 上次施加的左右边距（px），-1 表示还没施加过。用于每帧比对微信是否重置。 */
+    @Volatile
+    private var appliedSideMarginPx = -1
+
     /** 已经装过监视器的 footer，避免 onResume / 重复 attach 时叠加 listener。 */
     private val watchedFooters: MutableSet<ChatFooter> =
         java.util.Collections.newSetFromMap(java.util.WeakHashMap())
@@ -131,7 +135,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
                     // 面板收起、只有我们自己的抬升：裁掉屏幕外那段面板区，
                     // 底部缝隙才不会被面板白底填住。用 view.top（不含 translation）算，
                     // 抬升多少就正好露出多少。
-                    (parent.height - view.top).coerceIn(1, view.height)
+                    (parent.height - view.top).coerceIn(1, view.height.coerceAtLeast(1))
                 }
                 outline.setRoundRect(0, 0, view.width, visibleBottom, radiusPx)
             }
@@ -203,6 +207,32 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     }
 
     /**
+     * 微信在键盘/表情面板切换时会重建 footer 的 LayoutParams，把左右 margin 和
+     * clipToOutline 重置。这里只做几次整数/布尔比较，被重置就补回，开销可忽略。
+     */
+    private fun ensureFooterGeometry(footer: ChatFooter) {
+        val target = if (appliedSideMarginPx >= 0) {
+            appliedSideMarginPx
+        } else {
+            (sideMarginDp * footer.resources.displayMetrics.density).toInt().also {
+                appliedSideMarginPx = it
+            }
+        }
+
+        val lp = footer.layoutParams as? ViewGroup.MarginLayoutParams
+        if (lp != null && (lp.leftMargin != target || lp.rightMargin != target)) {
+            lp.leftMargin = target
+            lp.rightMargin = target
+            footer.layoutParams = lp
+            WeLogger.d(TAG, "reapplied footer side margins: side=${sideMarginDp}dp")
+        }
+        if (!footer.clipToOutline) {
+            footer.clipToOutline = true
+            WeLogger.d(TAG, "reapplied footer clipToOutline")
+        }
+    }
+
+    /**
      * 每帧盯住 `translationY`：
      *  - 微信把位移归零之后（键盘收起、面板收起）立刻把 gap 补回去；
      *  - 位移一旦变化就让 outline 失效，裁剪线跟着面板重新算，
@@ -216,6 +246,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         watchedFooters.add(footer)
         footer.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
             if (view is ChatFooter) {
+                ensureFooterGeometry(view)
                 syncBottomGap(view)
                 // 面板若是通过「重新布局」把自己摆进屏幕（而不是位移动画），
                 // 裁剪线也会跟着变 —— 这里必须刷新，否则面板被上一帧的线切掉。
@@ -225,6 +256,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
         footer.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             private var lastShift = Float.NaN
             override fun onPreDraw(): Boolean {
+                ensureFooterGeometry(footer)
                 // 只有「微信刚写了新位移」时才需要跟随（含键盘/面板动画的每一帧）。
                 // 平时值等于我们自己写的那个，直接跳过，不读 MMKV、不产生 IO。
                 if (!sameShift(footer.translationY, appliedShift)) syncBottomGap(footer)
@@ -264,6 +296,7 @@ object FloatingChatFooter : ClickableFeature(), IResolveDex {
     private fun applySideMargins(footer: ChatFooter) {
         val lp = footer.layoutParams as? ViewGroup.MarginLayoutParams ?: return
         val sideMarginPx = (sideMarginDp * footer.resources.displayMetrics.density).toInt()
+        appliedSideMarginPx = sideMarginPx
         lp.leftMargin = sideMarginPx
         lp.rightMargin = sideMarginPx
         footer.requestLayout()

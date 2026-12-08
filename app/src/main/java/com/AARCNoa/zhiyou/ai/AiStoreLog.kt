@@ -13,5 +13,5 @@ import com.AARCNoa.zhiyou.utils.WeLogger
  */
 internal fun storeLog(tag: String, message: String) {
     runCatching { WeLogger.w(tag, message) }
-    runCatching { android.util.Log.w("WCX-$tag", message) }
+    runCatching { android.util.Log.w(tag, message) }
 }

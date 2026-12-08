@@ -34,7 +34,7 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     // ── dex matchers ────────────────────────────────────────────────────────────
 
     // Safety-net: low-level SQL executor inside SnsSqliteDB / SnsCommentStorage
-    private val methodSnsSqliteDbExecSql1 by dexMethod {
+    private val methodSnsSqliteDbExecSql1 by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("com.tencent.mm.plugin.sns.storage.SnsSqliteDB", "execSQL")
             paramCount = 2
@@ -48,28 +48,28 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     }
 
     // SnsCommentStorage.deleteComment(snsId, commentSvrId, type)
-    private val methodSnsCommentStorageDeleteComment by dexMethod {
+    private val methodSnsCommentStorageDeleteComment by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("deleteComment", "com.tencent.mm.plugin.sns.storage.SnsCommentStorage")
         }
     }
 
     // SnsCommentStorage.deleteBySnsId(snsId)
-    private val methodSnsCommentStorageDeleteCommentBySnsId by dexMethod {
+    private val methodSnsCommentStorageDeleteCommentBySnsId by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("deleteBySnsId", "com.tencent.mm.plugin.sns.storage.SnsCommentStorage")
         }
     }
 
     // SnsComment.setCommentDelFlag() — prevents WeChat's in-memory soft-delete flag
-    private val methodSnsCommentSetCommentDelFlag by dexMethod {
+    private val methodSnsCommentSetCommentDelFlag by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("setCommentDelFlag", "com.tencent.mm.plugin.sns.storage.SnsComment")
         }
     }
 
     // SnsComment.convertFrom(Cursor) — called when WeChat reads a comment row from DB
-    private val methodSnsCommentConvertFromCursor by dexMethod {
+    private val methodSnsCommentConvertFromCursor by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("convertFrom", "com.tencent.mm.plugin.sns.storage.SnsComment")
         }
@@ -122,6 +122,20 @@ object AntiMomentCommentsDelete : SwitchFeature(), IResolveDex {
     // ── hooks ────────────────────────────────────────────────────────────────────
 
     override fun onEnable() {
+        val missing = listOf(
+            "execSql1" to methodSnsSqliteDbExecSql1,
+            "execSql2" to methodSnsSqliteDbExecSql2,
+            "deleteComment" to methodSnsCommentStorageDeleteComment,
+            "deleteBySnsId" to methodSnsCommentStorageDeleteCommentBySnsId,
+            "setCommentDelFlag" to methodSnsCommentSetCommentDelFlag,
+            "convertFromCursor" to methodSnsCommentConvertFromCursor,
+        ).filter { it.second.isPlaceholder }.map { it.first }
+        if (missing.isNotEmpty()) {
+            // 我们的 hookBefore/hookAfter 扩展会自动跳过占位符，不会崩；
+            // 但必须把缺失项写进日志，否则用户只会看到“开关开着但防撤回不生效”。
+            WeLogger.w(TAG, "防撤回锚点缺失，对应 hook 将跳过: ${missing.joinToString()}")
+        }
+
         // Safety net: block any raw DELETE SQL that bypasses the storage methods.
         listOf(
             methodSnsSqliteDbExecSql1,

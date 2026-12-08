@@ -262,11 +262,16 @@ object AiOverviewEntryState {
         publish(next)
     }
 
-    /** 开关写入后调用；只读内存索引，可在任意线程。好友索引未预热时保持现状。 */
+    /** 开关写入后调用；只读内存索引，可在任意线程。好友索引未预热时先补一次预热再判。 */
     fun refresh() {
         val next = runCatching {
             if (GroupDigestStore.hasEnabledGroup()) true
-            else AiProfileStore.anyAutoReplyOrNull() ?: return
+            else {
+                // 自动回复开关刚打开时，启动线程可能还没把索引建好；这里补一次。
+                // 直接 return 会把「已开启」吞掉，入口要等重启或下一次开关变化才出现。
+                AiProfileStore.warmAutoReplySet()
+                AiProfileStore.anyAutoReplyOrNull() ?: return
+            }
         }.getOrElse { return }
         publish(next)
     }
@@ -274,6 +279,8 @@ object AiOverviewEntryState {
     private fun publish(next: Boolean) {
         if (next == hasSource) return
         hasSource = next
+        // 只在变化时打一条：排查「入口怎么没了」时能看到是哪次来源变化把它关掉的。
+        WeLogger.d("AiOverviewEntryState", "总览入口显隐 -> $next")
         listener?.invoke()
     }
 }

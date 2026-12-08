@@ -40,7 +40,6 @@ dist/
 # 新仓库补充
 **/build/
 /.idea/
-/.workbuddy-ai/
 *.apk
 *.aab
 *.log

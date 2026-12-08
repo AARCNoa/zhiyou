@@ -26,11 +26,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
+import com.AARCNoa.zhiyou.ui.content.TextField
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,8 +60,6 @@ import com.AARCNoa.zhiyou.ui.utils.theme.lightScheme
 import com.AARCNoa.zhiyou.utils.android.getEnabled
 import com.AARCNoa.zhiyou.utils.android.setEnabled
 import com.AARCNoa.zhiyou.utils.android.showToast
-import com.AARCNoa.zhiyou.utils.HostFramework
-import com.AARCNoa.zhiyou.utils.hook_status.HookStatus
 import com.AARCNoa.zhiyou.ui.style.WxPalette
 import com.AARCNoa.zhiyou.ui.style.cardSurface
 import androidx.compose.ui.unit.sp
@@ -73,7 +70,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.style.TextOverflow
 import com.AARCNoa.zhiyou.ui.style.SoftDivider
 
 class MainActivity : ComponentActivity() {
@@ -114,10 +110,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (BuildConfig.HAS_LIBXPOSED_ENTRY) {
-            runCatching { HookStatus.init(this) }
-        }
-
         Shell.getShell()
 
         setContent {
@@ -126,13 +118,6 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-
-    private data class ActivationState(
-        val isActivated: Boolean,
-        val title: String,
-        val desc: String,
-        val color: Color
-    )
 
     @Composable
     private fun AppContent() {
@@ -159,49 +144,6 @@ class MainActivity : ComponentActivity() {
         // 宿主包名：改完立即反映到「快捷操作」的副标题上，不用退出重进。
         var hostPkg by remember {
             mutableStateOf(prefs.getString("host_pkg_name", PackageNames.WECHAT)!!)
-        }
-
-        @Composable
-        fun rememberActivationState(): ActivationState {
-            val xposedService by HookStatus.xposedService.collectAsState()
-            val isHookEnabled = remember(xposedService) {
-                xposedService?.scope?.contains(PackageNames.WECHAT) == true
-            }
-            // 框架服务（libxposed service）绑定只发生在模块进程，绑定失败不代表模块没注入。
-            // 微信进程加载模块时会把「框架 · API」写进跨进程缓存，读它来区分
-            // 「本页连不上服务」与「模块根本没被加载」两种情况——原来一律显示「未检测到
-            // Xposed 框架」，模块其实在工作时会误导用户。
-            // 依赖 xposedService：服务绑定后 HostFramework 会写入更准的版本号，
-            // 否则这里会一直停在绑定前读到的旧值。
-            val recordedFramework = remember(xposedService) { HostFramework.display() }
-
-            return remember(isHookEnabled, xposedService, recordedFramework) {
-                when {
-                    isHookEnabled -> ActivationState(
-                        isActivated = true,
-                        title = "已激活",
-                        desc = "${xposedService?.frameworkName} ${xposedService?.frameworkVersion} " +
-                                "(${xposedService?.frameworkVersionCode}), API ${xposedService?.apiVersion}",
-                        color = WxPalette.Ok
-                    )
-
-                    recordedFramework != "未知" -> ActivationState(
-                        isActivated = true,
-                        title = "已注入",
-                        desc = "微信进程内已由 $recordedFramework 加载；本页未能连接框架服务，" +
-                                "不影响微信内功能。若微信内功能异常，请确认作用域已勾选微信并重启微信。",
-                        color = WxPalette.Warning
-                    )
-
-                    else -> ActivationState(
-                        isActivated = false,
-                        title = "未激活",
-                        desc = "未检测到 Xposed 框架。请确认：① 模块已在管理器中启用 " +
-                                "② 作用域已勾选微信 ③ 安装或更新后重启微信",
-                        color = WxPalette.Danger
-                    )
-                }
-            }
         }
 
         Scaffold(
@@ -268,13 +210,7 @@ class MainActivity : ComponentActivity() {
                     .padding(top = 6.dp, start = 16.dp, end = 16.dp, bottom = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // ① 主状态卡（仿仪表盘：状态胶囊 + 图标 + 主标题 + 底部分栏）
-                if (BuildConfig.HAS_LIBXPOSED_ENTRY) {
-                    val activationState = rememberActivationState()
-                    StatusCard(state = activationState)
-                }
-
-                // ② 快捷操作：只剩「打开模块设置」——强行停止并启动微信已移除，
+                // ① 快捷操作：只剩「打开模块设置」——强行停止并启动微信已移除，
                 // 那一步会打断用户正在用的微信，收益远不如风险。
                 SectionTitle("快捷操作")
                 WhiteCard {
@@ -297,7 +233,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // ③ 模块管理：原来全藏在右上角三点菜单里，现在直接摆在主页。
+                // ② 模块管理：原来全藏在右上角三点菜单里，现在直接摆在主页。
                 SectionTitle("模块管理")
                 WhiteCard {
                     ListRow(
@@ -436,6 +372,8 @@ class MainActivity : ComponentActivity() {
                     val paths = remember {
                         @Suppress("SdCardPath")
                         listOf(
+                            "/data/data/${PackageNames.WECHAT}/files/mmkv/mm_prefs",
+                            "/data/data/${PackageNames.WECHAT}/files/mmkv/mm_prefs.crc",
                             "/data/data/${PackageNames.WECHAT}/files/mmkv/wekit_prefs",
                             "/data/data/${PackageNames.WECHAT}/files/mmkv/wekit_prefs.crc",
                         )
@@ -645,103 +583,6 @@ class MainActivity : ComponentActivity() {
                 color = WxPalette.textTertiary(),
                 modifier = Modifier.padding(start = 6.dp),
             )
-        }
-    }
-
-    /** 主状态卡：仿「仪表盘」顶部大卡 —— 状态胶囊 + 图标 + 主标题 + 底部分栏。 */
-    @Composable
-    private fun StatusCard(state: ActivationState) {
-        val shape = RoundedCornerShape(WxPalette.CardRadius)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .cardSurface(shape)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "状态",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = WxPalette.textSecondary(),
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Box(
-                        modifier = Modifier
-                            .background(state.color.copy(alpha = 0.12f), RoundedCornerShape(50))
-                            .padding(horizontal = 10.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = state.title,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = state.color,
-                        )
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(state.color.copy(alpha = 0.12f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (state.isActivated) {
-                                FilledIcons.Check_circle
-                            } else {
-                                FilledIcons.Warning
-                            },
-                            contentDescription = null,
-                            tint = state.color,
-                            modifier = Modifier.size(26.dp),
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = state.title,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = WxPalette.textPrimary(),
-                        )
-                        Text(
-                            text = state.desc,
-                            fontSize = 11.sp,
-                            color = WxPalette.textSecondary(),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(WxPalette.cardBorder())
-                )
-                Row {
-                    Column(Modifier.weight(1f)) {
-                        Text("版本", fontSize = 11.sp, color = WxPalette.textSecondary())
-                        Text(
-                            text = BuildConfig.VERSION_NAME,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WxPalette.textPrimary(),
-                        )
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text("激活框架", fontSize = 11.sp, color = WxPalette.textSecondary())
-                        Text(
-                            text = HostFramework.display(),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = WxPalette.textPrimary(),
-                        )
-                    }
-                }
         }
     }
 }

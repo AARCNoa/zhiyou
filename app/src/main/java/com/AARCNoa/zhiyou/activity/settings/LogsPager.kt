@@ -514,6 +514,7 @@ private fun LogTabContent(
     // Parsed content of the selected file (type depends on kind).
     var runEntries by remember(kind) { mutableStateOf<List<RunLogEntry>>(emptyList()) }
     var crashSections by remember(kind) { mutableStateOf<List<CrashSection>>(emptyList()) }
+    var crashTruncated by remember(kind) { mutableStateOf(false) }
     // 点统计卡上的错误/警告时弹出的级别清单（可单条复制、一键复制、点条目跳转定位）
     var levelSheet by remember(kind) { mutableStateOf<Char?>(null) }
     val scope = rememberCoroutineScope()
@@ -527,7 +528,7 @@ private fun LogTabContent(
     LaunchedEffect(selectedFile, refreshKey, listed) {
         loading = true
         if (selectedFile == null) {
-            runEntries = emptyList(); crashSections = emptyList()
+            runEntries = emptyList(); crashSections = emptyList(); crashTruncated = false
             // Only settle to "not loading" once listing is done and there is genuinely no file.
             if (listed) {
                 loading = false
@@ -538,7 +539,12 @@ private fun LogTabContent(
         val text = withContext(Dispatchers.IO) { readLog(selectedFile) }
         when (kind) {
             LogKind.RUN -> runEntries = withContext(Dispatchers.Default) { parseRunLog(text) }
-            LogKind.CRASH -> crashSections = withContext(Dispatchers.Default) { parseCrashLog(text) }
+            LogKind.CRASH -> {
+                // 崩溃日志可能几万行：只预览前 30KB，避免一次性渲染整段文本把日志页卡死。
+                crashTruncated = text.length > CRASH_PREVIEW_CHARS
+                val preview = if (crashTruncated) text.take(CRASH_PREVIEW_CHARS) else text
+                crashSections = withContext(Dispatchers.Default) { parseCrashLog(preview) }
+            }
         }
         loading = false
         onRefreshingChange(false)
@@ -612,6 +618,16 @@ private fun LogTabContent(
                     }
 
                     LogKind.CRASH -> {
+                        if (crashTruncated) {
+                            item(key = "crash-truncated") {
+                                Text(
+                                    text = "日志较大，仅预览前 30KB；完整内容请用右上角分享/保存。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         if (crashSections.isEmpty() && !loading) {
                             item(key = "empty-crash") { LogsEmpty("此日志文件为空") }
                         }
@@ -840,6 +856,12 @@ private fun FilePill(
 /** Long messages (over this many lines) collapse to a preview with an expand toggle. */
 private const val RUN_LOG_COLLAPSE_LINES = 5
 
+/** 崩溃日志只预览前 30KB，避免几万行文本一次性渲染。 */
+private const val CRASH_PREVIEW_CHARS = 30_000
+
+/** 崩溃段超过这个行数就折叠，避免单个堆栈占满整屏。 */
+private const val CRASH_COLLAPSE_LINES = 12
+
 @Composable
 private fun RunLogCard(entry: RunLogEntry) {
     // Split once; if the message runs past the threshold, show a 5-line preview + expand toggle.
@@ -935,27 +957,74 @@ private fun RunLogCard(entry: RunLogEntry) {
 
 @Composable
 private fun CrashSectionCard(section: CrashSection) {
+    val lines = remember(section.body) { section.body.split("\n") }
+    val isLong = lines.size > CRASH_COLLAPSE_LINES
+    val head = remember(lines) { lines.take(CRASH_COLLAPSE_LINES).joinToString("\n") }
+    val rest = remember(lines) { lines.drop(CRASH_COLLAPSE_LINES).joinToString("\n") }
+    var expanded by remember(section) { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = animTween(250),
+        label = "crash-chevron",
+    )
+
     SoftCard(
         contentPadding = 0,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(14.dp)) {
-            if (section.title.isNotEmpty()) {
-                Text(
-                    text = section.title,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MiuixTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (section.title.isNotEmpty()) {
+                    Text(
+                        text = section.title,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (isLong) {
+                    IconButton(
+                        onClick = { expanded = !expanded },
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = OutlinedIcons.Expand_more,
+                            contentDescription = if (expanded) "折叠" else "展开",
+                            tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .rotate(chevronRotation),
+                        )
+                    }
+                }
             }
+            if (section.title.isNotEmpty()) Spacer(Modifier.height(8.dp))
             SelectionContainer {
-                Text(
-                    text = section.body,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    color = MiuixTheme.colorScheme.onSurface,
-                )
+                Column {
+                    Text(
+                        text = if (isLong) head else section.body,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    if (isLong) {
+                        AnimatedVisibility(
+                            visible = expanded,
+                            enter = expandVertically() + fadeIn(),
+                            exit = shrinkVertically() + fadeOut(),
+                        ) {
+                            Text(
+                                text = rest,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

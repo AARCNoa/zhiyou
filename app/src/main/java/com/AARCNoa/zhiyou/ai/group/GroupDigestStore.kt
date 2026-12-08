@@ -90,7 +90,9 @@ object GroupDigestStore {
     fun saveConfig(config: GroupDigestConfig): Boolean {
         if (config.groupId.isEmpty() || config.groupId.contains('/')) return false
         val trimmed = config.trimmed(System.currentTimeMillis())
-        val wasEnabled = cache[trimmed.groupId]?.enabled == true
+        // 缓存没有这一项时以磁盘为准：只读缓存会把「磁盘开着、内存没读过」误判成 false，
+        // 关掉最后一个群时就不会通知入口隐藏。
+        val wasEnabled = (cache[trimmed.groupId] ?: readConfig(trimmed.groupId))?.enabled == true
         val text = runCatching { json.encodeToString(trimmed) }.getOrElse {
             log("config 序列化失败：${config.groupId}：${it.javaClass.simpleName}")
             return false
@@ -234,8 +236,20 @@ object GroupDigestStore {
 
     // ── 未读 ────────────────────────────────────────────────────────────────
 
-    /** 入口显隐用：是否有任一开启了自动总结的群。只读索引缓存，不逐个读单群文件。 */
-    fun hasEnabledGroup(): Boolean = loadIndex().groups.any { it.enabled }
+    /**
+     * 入口显隐用：是否有任一开启了自动总结的群。
+     *
+     * 正常情况下只读索引缓存；索引为空但 `groups/` 下还有单群文件时（索引丢失、旧版本
+     * 迁移遗漏），补读一次单群配置，避免「群在跑、入口却永远不出现」。
+     */
+    fun hasEnabledGroup(): Boolean {
+        val index = loadIndex()
+        if (index.groups.any { it.enabled }) return true
+        if (index.groups.isNotEmpty()) return false
+        return runCatching {
+            listGroupIds().any { readConfig(it)?.enabled == true }
+        }.getOrDefault(false)
+    }
 
     /** 入口红点用：所有群未读之和，>99 由 UI 显示 `99+`。 */
     fun unreadTotal(): Int {

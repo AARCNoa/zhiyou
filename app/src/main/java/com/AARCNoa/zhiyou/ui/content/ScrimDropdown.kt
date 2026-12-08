@@ -7,7 +7,6 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -16,6 +15,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
@@ -47,7 +47,6 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -261,28 +260,37 @@ fun ScrimDialog(
     show: Boolean,
     onDismissRequest: () -> Unit,
     title: String? = null,
+    /** 标题右侧的小字（例如「还没有定时任务」）；只在同时有标题时显示。 */
+    subtitle: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (!show) return
-    val shape = RoundedCornerShape(24.dp)
     OverlayHost(onDismissRequest = onDismissRequest) {
-        Column(
+        DialogCard(
             modifier = Modifier
                 .align(Alignment.Center)
                 .padding(horizontal = 24.dp)
                 .widthIn(max = 420.dp)
-                .shadow(24.dp, shape, clip = false)
-                .cardSurface(shape)
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .shadow(24.dp, DialogSpec.Shape, clip = false),
         ) {
             if (title != null) {
-                Text(
-                    text = title,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = WxPalette.textPrimary(),
-                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = title,
+                        style = DialogSpec.TitleTextStyle,
+                        color = WxPalette.textPrimary(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (subtitle != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = subtitle,
+                            fontSize = 13.sp,
+                            color = WxPalette.textTertiary(),
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
             content()
         }

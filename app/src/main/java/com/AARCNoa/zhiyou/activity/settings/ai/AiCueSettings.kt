@@ -64,6 +64,7 @@ internal fun AiCueSettings() {
     var enabled by remember { mutableStateOf(AiConfig.isCueSoundEnabled) }
     var selectedId by remember { mutableStateOf(AiConfig.cueSoundId) }
     var momentsComment by remember { mutableStateOf(AiConfig.isMomentsCommentEnabled) }
+    var contactEntry by remember { mutableStateOf(AiConfig.isContactEntryEnabled) }
     var delaySec by remember { mutableStateOf(AiConfig.replyDelaySec) }
     val selectedIndex = AiCueSound.Style.indexOf(selectedId)
 
@@ -182,6 +183,17 @@ internal fun AiCueSettings() {
         }
 
         SoftCard(contentPadding = 0) {
+            AiSwitchRow(
+                title = "资料页记忆标签",
+                subtitle = "点头像的资料页显示「AI 标签 / AI 记忆」入口",
+                checked = contactEntry,
+                onCheckedChange = {
+                    contactEntry = it
+                    AiConfig.setContactEntryEnabled(it)
+                },
+                showDivider = true,
+            )
+
             AiSwitchRow(
                 title = "朋友圈帮我评论",
                 subtitle = "长按朋友圈文字，AI 写三条不同风格的评论",

@@ -87,7 +87,7 @@ object AiSuggestGesture : ApiFeature() {
 
     /** 读档案会碰磁盘，放到单线程队列里，不在触摸分发里做 IO。 */
     private val worker = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "wcx-ai-suggest").apply { isDaemon = true }
+        Thread(runnable, "ai-suggest").apply { isDaemon = true }
     }
 
     /** View 类 → 存放消息对象的字段（没有则缓存 null）。双击时才用，主线程独占。 */

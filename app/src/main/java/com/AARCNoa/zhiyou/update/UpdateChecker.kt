@@ -26,9 +26,13 @@ sealed interface UpdateResult {
 /**
  * 更新检查：拉清单 → 比版本 → 选包。
  *
- * 清单放在仓库根、和源码一起提交，三个源读的是同一份文件，只是线路不同：
- * jsDelivr（CDN，最稳）→ gh-proxy + raw（raw 域名国内基本打不开，必须套代理）→
- * GitHub API 的 contents 接口（60 次/小时限流，放最后）。
+ * 清单放在仓库根、和源码一起提交，四个源读的是同一份文件，只是线路不同：
+ * GitHub API 的 contents 接口（官方、不缓存，60 次/小时限流）→ gh-proxy.com → gh-proxy.org →
+ * raw 直连（raw 域名国内基本打不开，留给海外用户）。
+ *
+ * 不用 jsDelivr：它按 `Accept-Encoding` 把同一个文件分成两份缓存，`@main` 这种可变地址
+ * 最长存 12 小时，而手动刷新只清得掉不压缩的那份。1.1 发版后客户端一直读到旧清单，
+ * 就是因为它请求的那份 gzip 缓存刷不掉。分支文件本来也不该交给 CDN 长期缓存。
  *
  * 刻意不解析 Release API 的 tag：我们发版用 `v1.1` 这种两位版本名，
  * 和 versionCode 对不上，从 tag 反推版本的写法在这里必然出错。
@@ -37,7 +41,7 @@ object UpdateChecker {
 
     private const val TAG = "UpdateChecker"
 
-    /** 换仓库只改这两行；[RELEASES_PAGE] 与三个源都由它拼出来。 */
+    /** 换仓库只改这两行；[RELEASES_PAGE] 与四个源都由它拼出来。 */
     private const val REPO = "AARCNoa/zhiyou"
     private const val BRANCH = "main"
 
@@ -61,13 +65,14 @@ object UpdateChecker {
     private data class Source(val url: String, val accept: String? = null)
 
     private val SOURCES = listOf(
-        Source("https://fastly.jsdelivr.net/gh/$REPO@$BRANCH/update.json"),
-        Source("https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"),
         Source(
             url = "https://api.github.com/repos/$REPO/contents/update.json",
             // 不带这个头返回的是 base64 包一层的 JSON，读出来是乱码。
             accept = "application/vnd.github.raw",
         ),
+        Source("https://gh-proxy.com/https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"),
+        Source("https://gh-proxy.org/https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"),
+        Source("https://raw.githubusercontent.com/$REPO/$BRANCH/update.json"),
     )
 
     private val client = OkHttpClient.Builder()
