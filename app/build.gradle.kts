@@ -28,7 +28,7 @@ android {
         targetSdk = libs.versions.targetSdk.get().toInt()
         // 版本号单一数据源：CI（.github/workflows/ci.yml）直接读取此处，
         // 发版时只需在此递增 versionCode / versionName
-        versionCode = 5
+        versionCode = 6
         versionName = "1.4"
 
         // TAG 是**内部标识**：Intent extra key / 旧数据目录迁移都用它。

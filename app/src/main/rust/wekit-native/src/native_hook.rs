@@ -118,9 +118,6 @@ const NORMS_NEWFSTATAT_WRAPPER_OFF: usize = 0xba86f0;
 #[cfg(target_arch = "aarch64")]
 const NORMS_FACCESSAT_WRAPPER_OFF: usize = 0xba8660;
 
-/// Upper bound of the library's mapping span (file is 13,036,496 B).
-const NORMS_SPAN: usize = 0x00c8_0000;
-
 // Syscall numbers used by the fd-level self-check. Android's 32-bit ARM ABI
 // numbers these differently from asm-generic (arm64), and `libc` only exposes
 // the 64-bit stat variants there, so pick per target instead of hard-coding.
@@ -1769,26 +1766,70 @@ unsafe fn find_normsg_probe_addr() -> usize {
     }
 }
 
-/// Scan the link map for `libwechatnormsg.so` and return its load base.
+/// `libwechatnormsg.so` 的实际映射信息，来自 `dl_iterate_phdr`。
 ///
-/// `dlopen(..., RTLD_NOLOAD)` by short name can miss the library when WeChat
-/// loaded it from a full APK path (or into another linker namespace), and
-/// `dlsym(RTLD_DEFAULT, ...)` misses it because `System.loadLibrary` uses
-/// `RTLD_LOCAL`. Walking the phdr list sees every mapped object regardless.
+/// 不同微信版本的 normsg 体积不同（8.0.79 的 PT_LOAD 只到 `+0xb3b058`，而
+/// 8.0.80/3220 到 `+0xc74208`）。硬编码 wrapper 偏移前必须先确认目标地址仍在
+/// 可执行 PT_LOAD 内，否则在 8.0.79 上读取 `base + 0xba86c0` 会直接落入未映射区。
 #[cfg(target_arch = "aarch64")]
-unsafe fn find_normsg_base() -> usize {
+#[derive(Clone, Copy)]
+struct NormsgImage {
+    base: usize,
+    /// 所有 PT_LOAD 的最高地址，用作 `NORMS_LIMIT` / `pc_is_normsg` 的边界。
+    end: usize,
+    /// 可执行 PT_LOAD 的起止地址。
+    exec_start: usize,
+    exec_end: usize,
+}
+
+/// 扫描 link map，返回 `libwechatnormsg.so` 的 base 与映射边界。
+#[cfg(target_arch = "aarch64")]
+unsafe fn find_normsg_image() -> Option<NormsgImage> {
     unsafe extern "C" fn cb(
         info: *mut libc::dl_phdr_info,
         _size: size_t,
         data: *mut c_void,
     ) -> c_int {
         unsafe {
-            if info.is_null() || (*info).dlpi_name.is_null() {
+            if info.is_null() || (*info).dlpi_name.is_null() || data.is_null() {
                 return 0;
             }
             let name = CStr::from_ptr((*info).dlpi_name).to_bytes();
-            if name.ends_with(b"libwechatnormsg.so") {
-                *(data as *mut usize) = (*info).dlpi_addr as usize;
+            if !name.ends_with(b"libwechatnormsg.so") {
+                return 0;
+            }
+            let base = (*info).dlpi_addr as usize;
+            let mut end = base;
+            let mut exec_start = 0usize;
+            let mut exec_end = 0usize;
+            let phdr = (*info).dlpi_phdr;
+            for i in 0..(*info).dlpi_phnum as usize {
+                let ph = &*phdr.add(i);
+                // PT_LOAD = 1, PF_X = 1 (ELF64).
+                if ph.p_type != 1 {
+                    continue;
+                }
+                let seg_start = base.wrapping_add(ph.p_vaddr as usize);
+                let seg_end = seg_start.wrapping_add(ph.p_memsz as usize);
+                if seg_end > end {
+                    end = seg_end;
+                }
+                if (ph.p_flags & 1) != 0 {
+                    if exec_start == 0 || seg_start < exec_start {
+                        exec_start = seg_start;
+                    }
+                    if seg_end > exec_end {
+                        exec_end = seg_end;
+                    }
+                }
+            }
+            if exec_start != 0 && exec_end > exec_start {
+                *(data as *mut Option<NormsgImage>) = Some(NormsgImage {
+                    base,
+                    end,
+                    exec_start,
+                    exec_end,
+                });
                 return 1;
             }
             0
@@ -1798,12 +1839,26 @@ unsafe fn find_normsg_base() -> usize {
     unsafe {
         let orig: DlIterFn = transmute(ORIG_DL_ITER.load(Ordering::Acquire));
         if (orig as usize) == 0 {
-            return 0;
+            return None;
         }
-        let mut base: usize = 0;
-        orig(Some(cb), &mut base as *mut usize as *mut c_void);
-        base
+        let mut image: Option<NormsgImage> = None;
+        orig(
+            Some(cb),
+            &mut image as *mut Option<NormsgImage> as *mut c_void,
+        );
+        image
     }
+}
+
+/// Scan the link map for `libwechatnormsg.so` and return its load base.
+///
+/// `dlopen(..., RTLD_NOLOAD)` by short name can miss the library when WeChat
+/// loaded it from a full APK path (or into another linker namespace), and
+/// `dlsym(RTLD_DEFAULT, ...)` misses it because `System.loadLibrary` uses
+/// `RTLD_LOCAL`. Walking the phdr list sees every mapped object regardless.
+#[cfg(target_arch = "aarch64")]
+unsafe fn find_normsg_base() -> usize {
+    unsafe { find_normsg_image().map(|image| image.base).unwrap_or(0) }
 }
 
 /// Hook `libwechatnormsg`'s private `openat` wrapper (the one that executes
@@ -1867,9 +1922,19 @@ const fn movz_x8(imm: u16) -> u32 {
 #[cfg(target_arch = "aarch64")]
 const MOV_X8_X0: u32 = 0xAA00_03E8;
 
+/// Read the first instruction of a hard-coded wrapper offset only when it is
+/// inside normsg's executable PT_LOAD. Missing mapping means a different
+/// WeChat/normsg build, not an address to dereference.
 #[cfg(target_arch = "aarch64")]
-unsafe fn wrapper_first_word(base: usize, off: usize) -> u32 {
-    unsafe { (base.wrapping_add(off) as *const u32).read_unaligned() }
+unsafe fn wrapper_first_word(image: NormsgImage, off: usize) -> Option<u32> {
+    unsafe {
+        let addr = image.base.checked_add(off)?;
+        let end = addr.checked_add(4)?;
+        if addr < image.exec_start || end > image.exec_end {
+            return None;
+        }
+        Some((addr as *const u32).read_unaligned())
+    }
 }
 
 /// `\x7fELF` little-endian; guards against a bad base derived from a
@@ -1885,10 +1950,23 @@ unsafe fn is_elf_base(base: usize) -> bool {
 /// 8.0.80 国内 3220 arm64 的偏移不能盲挂：先用每个 wrapper 的首条指令
 /// 校验版本，不匹配就跳过并记 W，避免在其它 8.0.80 构建上改写错误的函数入口。
 #[cfg(target_arch = "aarch64")]
-unsafe fn install_normsg_wrapper_hooks(base: usize) {
+unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
     unsafe {
-        if base == 0 {
-            return;
+        let image = match find_normsg_image() {
+            Some(image) => image,
+            None => {
+                NORMS_VERSION_MISMATCH.store(true, Ordering::Release);
+                logw!("anti-detect: normsg image bounds unavailable, skip wrapper hooks");
+                return;
+            }
+        };
+        let base = image.base;
+        if base_hint != 0 && base_hint != base {
+            logi!(
+                "anti-detect: normsg base corrected {:#x} -> {:#x}",
+                base_hint,
+                base
+            );
         }
         if !is_elf_base(base) {
             NORMS_VERSION_MISMATCH.store(true, Ordering::Release);
@@ -1899,15 +1977,19 @@ unsafe fn install_normsg_wrapper_hooks(base: usize) {
             return;
         }
         NORMS_BASE.store(base, Ordering::Release);
-        NORMS_LIMIT.store(base + NORMS_SPAN, Ordering::Release);
+        NORMS_LIMIT.store(image.end, Ordering::Release);
 
         // `openat` is the primary read path; if it cannot be hooked, let the poll
-        // retry the whole set on its next tick.
-        if wrapper_first_word(base, NORMS_OPENAT_WRAPPER_OFF) != movz_x8(0x38) {
+        // retry the whole set on its next tick. Non-3220 builds (e.g. 8.0.79)
+        // end before 0xba86c0, so the bounds check stops before touching unmapped
+        // memory and degrades cleanly instead of crashing the host.
+        if wrapper_first_word(image, NORMS_OPENAT_WRAPPER_OFF) != Some(movz_x8(0x38)) {
             NORMS_VERSION_MISMATCH.store(true, Ordering::Release);
             logw!(
-                "anti-detect: normsg openat wrapper mismatch at base {:#x}, skip wrapper hooks",
-                base
+                "anti-detect: normsg openat wrapper mismatch at base {:#x} (off {:#x}, image end {:#x}), skip wrapper hooks",
+                base,
+                NORMS_OPENAT_WRAPPER_OFF,
+                image.end
             );
             return;
         }
@@ -1927,65 +2009,75 @@ unsafe fn install_normsg_wrapper_hooks(base: usize) {
 
         // Generic `syscall(number, ...)` wrapper: covers call sites that don't use
         // the dedicated openat wrapper.
-        if wrapper_first_word(base, NORMS_SYSCALL_WRAPPER_OFF) == MOV_X8_X0 {
-            hook_normsg_wrapper(
-                base,
-                NORMS_SYSCALL_WRAPPER_OFF,
-                "syscall",
-                my_normsg_syscall as *mut c_void,
-                &raw mut ORIG_NORMS_SYSCALL_RAW,
-            );
-        } else {
-            logw!("anti-detect: normsg syscall wrapper mismatch, skip");
+        match wrapper_first_word(image, NORMS_SYSCALL_WRAPPER_OFF) {
+            Some(word) if word == MOV_X8_X0 => {
+                hook_normsg_wrapper(
+                    base,
+                    NORMS_SYSCALL_WRAPPER_OFF,
+                    "syscall",
+                    my_normsg_syscall as *mut c_void,
+                    &raw mut ORIG_NORMS_SYSCALL_RAW,
+                );
+            }
+            Some(_) => logw!("anti-detect: normsg syscall wrapper mismatch, skip"),
+            None => logw!("anti-detect: normsg syscall offset outside image, skip"),
         }
         // `readlinkat("/proc/self/fd/<n>")` on a sanitized memfd: report the
         // original procfs path instead of `/memfd:wk`.
-        if wrapper_first_word(base, NORMS_READLINKAT_WRAPPER_OFF) == movz_x8(0x4e) {
-            hook_normsg_wrapper(
-                base,
-                NORMS_READLINKAT_WRAPPER_OFF,
-                "readlinkat",
-                my_normsg_readlinkat as *mut c_void,
-                &raw mut ORIG_NORMS_READLINKAT_RAW,
-            );
-        } else {
-            logw!("anti-detect: normsg readlinkat wrapper mismatch, skip");
+        match wrapper_first_word(image, NORMS_READLINKAT_WRAPPER_OFF) {
+            Some(word) if word == movz_x8(0x4e) => {
+                hook_normsg_wrapper(
+                    base,
+                    NORMS_READLINKAT_WRAPPER_OFF,
+                    "readlinkat",
+                    my_normsg_readlinkat as *mut c_void,
+                    &raw mut ORIG_NORMS_READLINKAT_RAW,
+                );
+            }
+            Some(_) => logw!("anti-detect: normsg readlinkat wrapper mismatch, skip"),
+            None => logw!("anti-detect: normsg readlinkat offset outside image, skip"),
         }
         // `fstat(fd)` on a sanitized memfd: return the original procfs stat.
-        if wrapper_first_word(base, NORMS_FSTAT_WRAPPER_OFF) == movz_x8(0x50) {
-            hook_normsg_wrapper(
-                base,
-                NORMS_FSTAT_WRAPPER_OFF,
-                "fstat",
-                my_normsg_fstat as *mut c_void,
-                &raw mut ORIG_NORMS_FSTAT_RAW,
-            );
-        } else {
-            logw!("anti-detect: normsg fstat wrapper mismatch, skip");
+        match wrapper_first_word(image, NORMS_FSTAT_WRAPPER_OFF) {
+            Some(word) if word == movz_x8(0x50) => {
+                hook_normsg_wrapper(
+                    base,
+                    NORMS_FSTAT_WRAPPER_OFF,
+                    "fstat",
+                    my_normsg_fstat as *mut c_void,
+                    &raw mut ORIG_NORMS_FSTAT_RAW,
+                );
+            }
+            Some(_) => logw!("anti-detect: normsg fstat wrapper mismatch, skip"),
+            None => logw!("anti-detect: normsg fstat offset outside image, skip"),
         }
         // `newfstatat("/proc/self/fd/<n>")` on a sanitized memfd.
-        if wrapper_first_word(base, NORMS_NEWFSTATAT_WRAPPER_OFF) == movz_x8(0x4f) {
-            hook_normsg_wrapper(
-                base,
-                NORMS_NEWFSTATAT_WRAPPER_OFF,
-                "newfstatat",
-                my_normsg_newfstatat as *mut c_void,
-                &raw mut ORIG_NORMS_NEWFSTATAT_RAW,
-            );
-        } else {
-            logw!("anti-detect: normsg newfstatat wrapper mismatch, skip");
+        match wrapper_first_word(image, NORMS_NEWFSTATAT_WRAPPER_OFF) {
+            Some(word) if word == movz_x8(0x4f) => {
+                hook_normsg_wrapper(
+                    base,
+                    NORMS_NEWFSTATAT_WRAPPER_OFF,
+                    "newfstatat",
+                    my_normsg_newfstatat as *mut c_void,
+                    &raw mut ORIG_NORMS_NEWFSTATAT_RAW,
+                );
+            }
+            Some(_) => logw!("anti-detect: normsg newfstatat wrapper mismatch, skip"),
+            None => logw!("anti-detect: normsg newfstatat offset outside image, skip"),
         }
         // Module-path existence probes from normsg: return ENOENT.
-        if wrapper_first_word(base, NORMS_FACCESSAT_WRAPPER_OFF) == movz_x8(0x30) {
-            hook_normsg_wrapper(
-                base,
-                NORMS_FACCESSAT_WRAPPER_OFF,
-                "faccessat",
-                my_normsg_faccessat as *mut c_void,
-                &raw mut ORIG_NORMS_FACCESSAT_RAW,
-            );
-        } else {
-            logw!("anti-detect: normsg faccessat wrapper mismatch, skip");
+        match wrapper_first_word(image, NORMS_FACCESSAT_WRAPPER_OFF) {
+            Some(word) if word == movz_x8(0x30) => {
+                hook_normsg_wrapper(
+                    base,
+                    NORMS_FACCESSAT_WRAPPER_OFF,
+                    "faccessat",
+                    my_normsg_faccessat as *mut c_void,
+                    &raw mut ORIG_NORMS_FACCESSAT_RAW,
+                );
+            }
+            Some(_) => logw!("anti-detect: normsg faccessat wrapper mismatch, skip"),
+            None => logw!("anti-detect: normsg faccessat offset outside image, skip"),
         }
     }
 }

@@ -198,6 +198,29 @@ object AddMainScreenFab : ClickableFeature() {
         FabItemConfig("8", FabType.MARK_ALL_READ, "清空未读", "Check_circle")
     )
 
+    private fun defaultNameFor(type: FabType): String = when (type) {
+        FabType.MARK_ALL_READ -> "清空未读"
+        FabType.MODULE_SETTINGS -> "模块设置"
+        FabType.RESTART_HOST -> "重启微信"
+        FabType.FORCE_STOP -> "强行停止"
+        FabType.START_ACTIVITY -> ""
+    }
+
+    private fun defaultIconFor(type: FabType): String = when (type) {
+        FabType.MARK_ALL_READ -> "Check_circle"
+        FabType.MODULE_SETTINGS -> "Extension"
+        FabType.RESTART_HOST -> "Update"
+        FabType.FORCE_STOP -> "Cancel"
+        FabType.START_ACTIVITY -> "Qr_code_scanner"
+    }
+
+    private val builtInDefaultNames = setOf(
+        defaultNameFor(FabType.MARK_ALL_READ),
+        defaultNameFor(FabType.MODULE_SETTINGS),
+        defaultNameFor(FabType.RESTART_HOST),
+        defaultNameFor(FabType.FORCE_STOP),
+    )
+
     private fun loadConfig(): List<FabItemConfig> {
         val jsonStr = WePrefs.getString(KEY_FAB_CONFIG) ?: return defaultList
         return try {
@@ -521,6 +544,21 @@ object AddMainScreenFab : ClickableFeature() {
             var newActivity by remember { mutableStateOf("") }
             var newIconName by remember { mutableStateOf("Qr_code_scanner") }
 
+            fun selectType(type: FabType) {
+                newType = type
+                if (type == FabType.START_ACTIVITY) {
+                    if (newName in builtInDefaultNames) {
+                        newName = ""
+                        newIconName = defaultIconFor(FabType.START_ACTIVITY)
+                    }
+                } else {
+                    // 内置动作没有预设 Activity 填写流程，选中即补齐名称和图标，
+                    // 否则名称为空会一直让「添加」按钮保持禁用，删掉后就加不回来。
+                    newName = defaultNameFor(type)
+                    newIconName = defaultIconFor(type)
+                }
+            }
+
             val hasType = { type: FabType -> existingItems.any { it.type == type } }
             val canAdd = newName.isNotBlank() &&
                     (newType != FabType.START_ACTIVITY || newActivity.isNotBlank())
@@ -552,12 +590,12 @@ object AddMainScreenFab : ClickableFeature() {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable(enabled = !unavailable) { newType = type },
+                                    .clickable(enabled = !unavailable) { selectType(type) },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 RadioButton(
                                     selected = newType == type,
-                                    onClick = { newType = type },
+                                    onClick = { selectType(type) },
                                     enabled = !unavailable,
                                 )
                                 Text(
