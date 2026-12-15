@@ -383,64 +383,33 @@ object WeLogger {
         }
     }
 
-    // ========== Tag + String ==========
+    // ========== 落点：logcat + 文件队列 ==========
 
-    fun e(tag: String?, msg: String) {
-        Log.e(TAG, "$tag: $msg")
-        enqueue(WriteTask.Record("E", tag, msg, null, System.currentTimeMillis()))
+    /**
+     * 所有级别的唯一落点。
+     *
+     * `Log.e/w/i/d(tag, msg, t)` 的 logcat 输出等于 `msg + '\n' + Log.getStackTraceString(t)`，
+     * 所以这里统一用 `Log.println`，5 个级别不必各写一遍「有无 throwable」的分支。
+     * D/V 只保留在 debug 包：release 下连 logcat 都不打，避免热路径上的同步写 logd 拖慢 UI。
+     */
+    private fun emit(priority: Int, level: String, tag: String?, msg: String, t: Throwable?) {
+        if (priority <= Log.DEBUG && !BuildConfig.DEBUG) return
+        val text = if (t == null) "$tag: $msg" else "$tag: $msg\n${Log.getStackTraceString(t)}"
+        Log.println(priority, TAG, text)
+        enqueue(WriteTask.Record(level, tag, msg, t, System.currentTimeMillis()))
     }
 
-    fun w(tag: String?, msg: String) {
-        Log.w(TAG, "$tag: $msg")
-        enqueue(WriteTask.Record("W", tag, msg, null, System.currentTimeMillis()))
-    }
+    fun e(tag: String?, msg: String) = emit(Log.ERROR, "E", tag, msg, null)
+    fun w(tag: String?, msg: String) = emit(Log.WARN, "W", tag, msg, null)
+    fun i(tag: String?, msg: String) = emit(Log.INFO, "I", tag, msg, null)
+    fun d(tag: String?, msg: String) = emit(Log.DEBUG, "D", tag, msg, null)
+    fun v(tag: String?, msg: String) = emit(Log.VERBOSE, "V", tag, msg, null)
 
-    fun i(tag: String?, msg: String) {
-        Log.i(TAG, "$tag: $msg")
-        enqueue(WriteTask.Record("I", tag, msg, null, System.currentTimeMillis()))
-    }
-
-    fun d(tag: String?, msg: String) {
-        // 详细日志只保留在 debug 包：release 下连 logcat 都不打，避免列表/绘制等
-        // 热路径上的 Log.d 同步写 logd 拖慢 UI（D 级本来就不落盘）。
-        if (!BuildConfig.DEBUG) return
-        Log.d(TAG, "$tag: $msg")
-        enqueue(WriteTask.Record("D", tag, msg, null, System.currentTimeMillis()))
-    }
-
-    fun v(tag: String?, msg: String) {
-        // V 级同样只保留在 debug 包。
-        if (!BuildConfig.DEBUG) return
-        Log.v(TAG, "$tag: $msg")
-    }
-
-    // ========== Tag + String + Throwable ==========
-
-    fun e(tag: String?, msg: String, e: Throwable) {
-        Log.e(TAG, "$tag: $msg", e)
-        enqueue(WriteTask.Record("E", tag, msg, e, System.currentTimeMillis()))
-    }
-
-    fun w(tag: String?, msg: String, e: Throwable) {
-        Log.w(TAG, "$tag: $msg", e)
-        enqueue(WriteTask.Record("W", tag, msg, e, System.currentTimeMillis()))
-    }
-
-    fun i(tag: String?, msg: String, e: Throwable) {
-        Log.i(TAG, "$tag: $msg", e)
-        enqueue(WriteTask.Record("I", tag, msg, e, System.currentTimeMillis()))
-    }
-
-    fun d(tag: String?, msg: String, e: Throwable) {
-        if (!BuildConfig.DEBUG) return
-        Log.d(TAG, "$tag: $msg", e)
-        enqueue(WriteTask.Record("D", tag, msg, e, System.currentTimeMillis()))
-    }
-
-    fun v(tag: String?, msg: String, e: Throwable) {
-        if (!BuildConfig.DEBUG) return
-        Log.v(TAG, "$tag: $msg", e)
-    }
+    fun e(tag: String?, msg: String, e: Throwable) = emit(Log.ERROR, "E", tag, msg, e)
+    fun w(tag: String?, msg: String, e: Throwable) = emit(Log.WARN, "W", tag, msg, e)
+    fun i(tag: String?, msg: String, e: Throwable) = emit(Log.INFO, "I", tag, msg, e)
+    fun d(tag: String?, msg: String, e: Throwable) = emit(Log.DEBUG, "D", tag, msg, e)
+    fun v(tag: String?, msg: String, e: Throwable) = emit(Log.VERBOSE, "V", tag, msg, e)
 
     // ========== Stack Trace ==========
 

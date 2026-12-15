@@ -28,6 +28,10 @@ import dev.ujhhgtg.reflekt.reflekt
 )
 object BlockAllMentionNotifications : SwitchFeature(), IResolveDex {
 
+    /** 开关已并入「消息类型过滤屏蔽 → 群聊规则」，设置页不再单独展示。 */
+    override val hidden: Boolean
+        get() = true
+
     private const val TAG = "BlockAtAll"
     private const val NOTIFY_ALL = "notify@all"
 

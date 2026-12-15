@@ -71,7 +71,15 @@ command -v cygpath >/dev/null 2>&1 && APK_FOR_ADB="$(cygpath -w "$APK")"
 # 从旧 v347 包覆盖安装属于降级，不加这个参数会被 INSTALL_FAILED_VERSION_DOWNGRADE 拒绝。
 "$ADB" install -r -d "$APK_FOR_ADB" | tail -2
 
-LOG="/sdcard/Android/data/com.tencent.mm/WCX/logs/wcx-$(date +%Y-%m-%d).log"
+# 当前版本 moduleData 在 files/wxastore；旧版本在 cache/wxastore。
+# 两处都探测，避免脚本统计到空文件、把 E/W 误报成 0。
+LOG_FILES="/sdcard/Android/data/com.tencent.mm/files/wxastore/logs/log-$(date +%Y-%m-%d).log"
+LOG_CACHE="/sdcard/Android/data/com.tencent.mm/cache/wxastore/logs/log-$(date +%Y-%m-%d).log"
+if "$ADB" shell "test -f '$LOG_FILES'" >/dev/null 2>&1; then
+  LOG="$LOG_FILES"
+else
+  LOG="$LOG_CACHE"
+fi
 # 先记下当前行数：只统计本次启动新增的行。
 # 旧实现用 tail -n 200，新包日志很少时会把上一版（或上一次启动）的错误算进来，
 # 表现为「明明 0 错误却报 3 条」——排查时极易误判。

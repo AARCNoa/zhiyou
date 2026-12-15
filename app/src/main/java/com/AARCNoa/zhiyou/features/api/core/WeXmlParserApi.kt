@@ -20,6 +20,7 @@ object WeXmlParserApi : ApiFeature(), IResolveDex {
     private val listeners = CopyOnWriteArrayList<IAfterParseListener>()
 
     fun addListener(listener: IAfterParseListener) {
+        ensureStarted()
         listeners.add(listener)
     }
 

@@ -27,6 +27,7 @@ object WeShortVideosShareMenuApi : ApiFeature(), IResolveDex {
     private val menuItems = MenuRegistry<MenuItem>()
 
     fun addProvider(provider: IMenuItemsProvider) {
+        ensureStarted()
         menuItems.register(provider, provider.getMenuItems())
     }
 

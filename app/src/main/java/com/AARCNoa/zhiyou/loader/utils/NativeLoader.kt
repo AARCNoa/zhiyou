@@ -9,12 +9,20 @@ import kotlin.io.path.exists
 
 object NativeLoader {
 
-    init {
+    /**
+     * 尽早加载 native 库。
+     *
+     * 由 `ModuleLoader.init`（Xposed 入口，早于 Application 创建）调用，
+     * 让 `native_init` 能在 WeChat 第一次扫描 maps/status/root 之前装好钩子。
+     * `System.loadLibrary` 幂等，后续 [init] 再调用不会重复映射。
+     */
+    fun loadLibraries() {
         System.loadLibrary("dexkit")
         System.loadLibrary("zhiyou_native")
     }
 
     fun init(hostCtx: Context) {
+        loadLibraries()
         val mmkvDir = hostCtx.filesDir.toPath() / "mmkv"
         if (!mmkvDir.exists()) {
             mmkvDir.createDirsSafe()

@@ -86,11 +86,17 @@ object WeLauncher {
                 context.getSharedPreferences("${PackageNames.WECHAT}_preferences", Context.MODE_PRIVATE)
             RuntimeConfig.mmPrefs = prefs
 
-            // Compose 的 Resources.getString 在宿主资源表缺 ID 时会抛 NotFoundException，
-            // 这里统一降级为字符串 "null"，避免整页渲染崩掉。
+            // 只在参数命中模块自己的 string ID 时才接管：这条 hook 是全局的，原写法把微信
+            // 每一次取字符串都变成一次 Xposed 桥反射（invokeOriginalMethod），而模块自己的
+            // string 只有 `R$string` 里那两条（其余 UI 文案都是字面量）。宿主 ID 现在走原生
+            // 直调；非模块 ID 的异常也不再被吞成 "null"（那会把微信自身的资源缺陷藏起来）。
+            // 反射取不到 ID 时退回「全部接管」，保持原来的兜底语义。
             Resources::class.java.getDeclaredMethod("getString", int).hookBeforeDirectly {
+                val id = args?.getOrNull(0) as? Int ?: return@hookBeforeDirectly
+                if (moduleStringIds.isNotEmpty() && id !in moduleStringIds) return@hookBeforeDirectly
                 result = runCatching { invokeOriginal() }.getOrNull() ?: "null"
             }
+            WeLogger.d(TAG, "resources guard: ${moduleStringIds.size} module string id(s)")
         }
 
         runCatching {
@@ -100,4 +106,24 @@ object WeLauncher {
     }
 
     private const val TAG = "WeLauncher"
+
+    /**
+     * 模块自己的 string 资源 ID（`R$string` 的全部静态 int 字段）。
+     *
+     * 取不到时返回空集，调用方据此退回「全部接管」的旧行为——宁可多付桥调用，
+     * 也不让缺 ID 的兜底静默消失。
+     */
+    private val moduleStringIds: Set<Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        runCatching {
+            val rString = Class.forName(
+                "com.AARCNoa.zhiyou.R\$string",
+                false,
+                WeLauncher::class.java.classLoader,
+            )
+            rString.declaredFields
+                .filter { java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType }
+                .map { it.getInt(null) }
+                .toSet()
+        }.getOrDefault(emptySet())
+    }
 }

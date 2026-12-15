@@ -18,10 +18,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 
-import java.text.ParsePosition
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.ResolverStyle
 import java.util.Calendar
-import java.util.Date
 import java.util.Locale
 import com.AARCNoa.zhiyou.ui.icons.OutlinedIcons
 
@@ -67,7 +69,9 @@ fun WeDateTimeField(
         singleLine = true,
         isError = isError,
         supportingText = if (isError) {
-            { Text("时间格式不正确 (".format(mode.pattern)) }
+            // 原来是 `"时间格式不正确 (".format(pattern)`：串里没有占位符，参数被 String.format 丢掉，
+            // 界面上只剩一个悬空的左括号。改成插值，格式串真正显示出来。
+            { Text("时间格式不正确（${mode.pattern}）") }
         } else null,
         trailingIcon = {
             IconButton(
@@ -147,7 +151,8 @@ fun parseMinuteOfDay(text: String): Int? {
     return hour * 60 + minute
 }
 
-fun formatDateTime(millis: Long): String = dateTimeFormat().format(Date(millis))
+fun formatDateTime(millis: Long): String =
+    DATE_TIME_FORMATTER.format(Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()))
 
 /**
  * Parses `yyyy-MM-dd HH:mm:ss` into epoch millis, or null when the text isn't a valid timestamp.
@@ -156,14 +161,32 @@ fun formatDateTime(millis: Long): String = dateTimeFormat().format(Date(millis))
 fun parseDateTime(text: String): Long? {
     val trimmed = text.trim()
     if (trimmed.isEmpty()) return null
-    val position = ParsePosition(0)
-    val parsed = dateTimeFormat().parse(trimmed, position) ?: return null
-    if (position.index != trimmed.length) return null
-    return parsed.time
+    val parsed = runCatching { LocalDateTime.parse(trimmed, DATE_TIME_PARSER) }.getOrNull() ?: return null
+    // `u` 认 0000（= 公元前 1 年），原来的 `yyyy`（year-of-era）不认：保持旧口径。
+    if (parsed.year < 1) return null
+    return parsed.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 }
 
-private fun dateTimeFormat() =
-    SimpleDateFormat(WeDateTimeMode.DATE_TIME.pattern, Locale.getDefault()).apply { isLenient = false }
+/**
+ * 格式化与解析各一个实例，都是常量：原来 `parseDateTime` / `formatDateTime` 每次调用都
+ * `SimpleDateFormat(...)`，而输入框每敲一个键（isError 判断）就会解析一次。
+ * `DateTimeFormatter` 不可变、线程安全，可以直接当常量。
+ *
+ * 三个细节：
+ * - 模式里的 `y`（year-of-era）换成 `u`（year）—— STRICT 解析下 `y` 没有 era 字段会直接失败。
+ * - STRICT 解析等价于原来的 `isLenient = false`：月 13、2 月 30 号这类溢出值仍然被拒绝。
+ * - 解析放宽成 `M-d H:m:s`（1~2 位数字）：原来 `SimpleDateFormat` 也接受 `2026-1-4 0:0:0` 这种
+ *   手输格式；显示仍用 `yyyy-MM-dd HH:mm:ss`。
+ */
+private val DATE_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern(
+        WeDateTimeMode.DATE_TIME.pattern.replace('y', 'u'),
+        Locale.getDefault(),
+    )
+
+private val DATE_TIME_PARSER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("u-M-d H:m:s", Locale.getDefault())
+        .withResolverStyle(ResolverStyle.STRICT)
 
 /** The current wall-clock time as a minute-of-day, the shape [WeTimeOfDayField] works in. */
 internal fun currentMinuteOfDay(): Int = Calendar.getInstance().let {

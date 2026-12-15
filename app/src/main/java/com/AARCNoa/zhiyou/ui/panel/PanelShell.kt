@@ -74,6 +74,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -395,11 +396,17 @@ private fun PanelActionStrip(
             (it.y - stripPosition.y - firstRowCenter).coerceAtLeast(0f)
         }
         ?: 0f
-    val progress by animateFloatAsState(
+    // 不要 `by`：这个动画的每一帧都会写新值。只要在组合期读一次（`progress > 0f` 或把 Float
+    // 传给子级），整个动作栏（含几十个按钮的 FlowRow）就会跟着每帧重组一次，共 320ms。
+    val progressState = animateFloatAsState(
         targetValue = if (search?.expanded == true) 1f else 0f,
         animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
         label = "panel-action-search",
     )
+    // 只在「动画从 0 起步 / 回到 0」这一瞬间变化：用来决定搜索浮层要不要留在组合里。
+    val showSearchField by remember(search) {
+        derivedStateOf { progressState.value > 0f }
+    }
 
     Box(
         modifier = Modifier
@@ -444,10 +451,12 @@ private fun PanelActionStrip(
                 )
             }
         }
-        if (search != null && (search.expanded || progress > 0f)) {
+        if (search != null && (search.expanded || showSearchField)) {
             PanelActionSearchField(
                 search = search,
-                progress = progress,
+                // 传取值函数而不是快照值：帧内所有用法（缩放/位移/透明度/底色）都在
+                // graphicsLayer / drawBehind 里读，动画只走绘制阶段，不再触发重组。
+                progress = { progressState.value },
                 originFraction = originFraction,
                 originYOffsetPx = originYOffsetPx,
             )
@@ -514,13 +523,19 @@ private fun PanelActionSearchButton(
 @Composable
 private fun PanelActionSearchField(
     search: PanelActionSearch,
-    progress: Float,
+    /**
+     * 展开进度。传函数而不是 Float：所有用到它的地方都在 `graphicsLayer` / `drawBehind` 里，
+     * 组合期读一次就会让这 320ms 的每一帧都重组一遍（浮层的 composer 不算便宜）。
+     */
+    progress: () -> Float,
     originFraction: Float,
     originYOffsetPx: Float,
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val density = LocalDensity.current
+    // 颜色属于主题，组合期取一次即可；只有 alpha 是逐帧变化的，放到绘制阶段。
+    val circleColor = MaterialTheme.colorScheme.primaryContainer
     LaunchedEffect(search.expanded) {
         if (search.expanded) {
             delay(120)
@@ -541,7 +556,7 @@ private fun PanelActionSearchField(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    scaleX = progress.coerceAtLeast(0.01f)
+                    scaleX = progress().coerceAtLeast(0.01f)
                     transformOrigin = TransformOrigin(originFraction, 0.5f)
                 }
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f)),
@@ -556,15 +571,16 @@ private fun PanelActionSearchField(
                     search.onExpandedChange(false)
                 },
                 modifier = Modifier.graphicsLayer {
-                    translationX = iconStartPx * (1f - progress)
-                    translationY = originYOffsetPx * (1f - progress)
+                    val p = progress()
+                    translationX = iconStartPx * (1f - p)
+                    translationY = originYOffsetPx * (1f - p)
                 },
             ) {
                 Box(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = progress)),
+                        .drawBehind { drawCircle(circleColor, alpha = progress()) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(OutlinedIcons.Search, "关闭搜索")
@@ -576,7 +592,7 @@ private fun PanelActionSearchField(
                 modifier = Modifier
                     .weight(1f)
                     .focusRequester(focusRequester)
-                    .graphicsLayer { alpha = ((progress - 0.25f) / 0.75f).coerceIn(0f, 1f) },
+                    .graphicsLayer { alpha = ((progress() - 0.25f) / 0.75f).coerceIn(0f, 1f) },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 singleLine = true,

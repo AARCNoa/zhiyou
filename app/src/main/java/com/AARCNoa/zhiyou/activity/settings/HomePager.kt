@@ -54,6 +54,9 @@ import com.AARCNoa.zhiyou.constants.PackageNames
 import com.AARCNoa.zhiyou.constants.Preferences
 import com.AARCNoa.zhiyou.features.ai.AiConfig
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
+import com.AARCNoa.zhiyou.features.core.FeatureMeta
+import com.AARCNoa.zhiyou.features.core.FeatureRuntime
+import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.ui.icons.OutlinedIcons
 import com.AARCNoa.zhiyou.ui.style.SoftDivider
 import com.AARCNoa.zhiyou.ui.content.BottomSheetHost
@@ -180,9 +183,10 @@ fun HomePager(
 ) {
     val context = LocalContext.current
     // 分子分母同源：都不含内部服务与当前版本不适用项，否则分母会凭空多出几十项。
-    val toggleable = toggleableFeatures
+    // 设置页只读元数据与偏好，不为了计数创建功能实例。
+    val toggleable = toggleableMetas
     val enabledCount = remember(sheetOpen) {
-        toggleable.count { it.effectiveEnabled }
+        toggleable.count { it.enabledByPreference() }
     }
     val totalCount = remember { toggleable.size }
 
@@ -205,8 +209,8 @@ fun HomePager(
 
     val searchableItems = remember {
         // 搜索**显式排除「密友功能」分类**：避免随便搜一个词就把密友入口暴露出来。
-        // 内部 API 与当前版本不适用项已由 toggleableFeatures 排除。
-        toggleable.filter { item -> "密友功能" !in item.categories }
+        // 内部 API 与当前版本不适用项已由 toggleableMetas 排除。
+        toggleableMetas.filter { meta -> "密友功能" !in meta.categories }
     }
     val filteredItems = remember(query) {
         if (!searching) emptyList()
@@ -248,6 +252,11 @@ fun HomePager(
         // 直接用 check() 的返回值：再读一次 cachedAvailable() 是本该一致的第二条来源，
         // 真出现「弹窗说有新版、行上没提示」时反而不容易查。
         availableUpdate = UpdateChecker.check() as? UpdateResult.Available
+    }
+    LaunchedEffect(Unit) {
+        // 排查用：设置主页只读元数据，正常情况下实例数应保持在启动清单附近。
+        delay(300)
+        WeLogger.d("SettingsPerf", "home composed, instances=${FeatureRuntime.instantiated().size}")
     }
 
     MiuixListScaffold(title = "", showTopBar = false) {
@@ -302,7 +311,7 @@ fun HomePager(
         if (!searchExpanded) {
             // ---- 三张卡共用同一套模板与同一个间距 ----
             // 原来三段间距是 10 / 16 / 26，看起来像三块互不相干的内容；现在等距排列。
-            homeCard("activation") { ActivationCard(onOpenHealth = onOpenModuleHealth) }
+            homeCard("activation") { ActivationCard(onOpenHealth = onOpenModuleHealth, sheetOpen = sheetOpen) }
             // AI 配置是模块级共享能力：紧贴「模块已激活」放，位置固定、只此一处。
             homeCard("ai") { AiActivationCard() }
             homeCard("stats") {
@@ -400,12 +409,12 @@ fun HomePager(
                 }
 
                 else -> {
-                    itemsIndexed(filteredItems, key = { _, item -> item.name }) { index, item ->
+                    itemsIndexed(filteredItems, key = { _, meta -> meta.name }) { index, meta ->
                         CatRow(
-                            item = item,
-                            checked = switchStates[item.name]
-                                ?: (item.effectiveEnabled == true),
-                            onCheckedChange = { switchStates[item.name] = it },
+                            item = featureFor(meta),
+                            checked = switchStates[meta.name]
+                                ?: meta.enabledByPreference(),
+                            onCheckedChange = { switchStates[meta.name] = it },
                             modifier = Modifier
                                 .then(if (index == 0) Modifier.padding(top = 12.dp) else Modifier)
                                 .groupedCardItem(index, filteredItems.size, dividerStart = 14.dp),
@@ -443,8 +452,8 @@ internal fun HomeSheetHost(
 ) {
     if (kind == null) return
 
-    // 与主页、搜索共用同一份清单：不含内部 API 服务与当前版本不适用项。
-    val allItems = userVisibleFeatures
+    // 与主页、搜索共用同一份元数据清单：不含内部 API 服务与当前版本不适用项。
+    val allItems = visibleFeatureMetas
     // null = 一级列表；非空 = 已进入该分类（二级）。kind 变化时复位。
     var category by remember(kind) { mutableStateOf<String?>(null) }
     var pendingFeatureName by remember(kind) { mutableStateOf<String?>(null) }
@@ -456,6 +465,11 @@ internal fun HomeSheetHost(
     }
 
     val listState = rememberLazyListState()
+    LaunchedEffect(category) {
+        // 排查用：进入分类后只应实例化当前可见行，不应回到全量。
+        delay(300)
+        WeLogger.d("SettingsPerf", "sheet category=$category instances=${FeatureRuntime.instantiated().size}")
+    }
     LaunchedEffect(category, pendingFeatureName) {
         val opened = category
         val target = pendingFeatureName
@@ -481,7 +495,7 @@ internal fun HomeSheetHost(
             FEATURE_CATEGORIES.associate { entry ->
                 val ofCat = allItems.filter { entry.first in it.categories }
                 entry.first to (
-                    ofCat.count { (it as? SwitchFeature)?.effectiveEnabled == true } to ofCat.size
+                    ofCat.count { it.enabledByPreference() } to ofCat.size
                     )
             }
         }
@@ -500,7 +514,7 @@ internal fun HomeSheetHost(
                 val count = when (kind) {
                     // allItems 已排除内部 API 与当前版本不适用项，分子分母同源。
                     HOME_SHEET_ENABLED ->
-                        allItems.count { (it as? SwitchFeature)?.effectiveEnabled == true }
+                        allItems.count { it.enabledByPreference() }
                     HOME_SHEET_ALL -> allItems.size
                     else -> FEATURE_CATEGORIES.size
                 }
@@ -600,13 +614,13 @@ internal fun HomeSheetHost(
 
                 else -> FeatureSheetItems(
                     items = if (kind == HOME_SHEET_ENABLED) {
-                        allItems.filter { (it as? SwitchFeature)?.effectiveEnabled == true }
+                        allItems.filter { it.enabledByPreference() }
                     } else {
                         allItems
                     },
-                    onPick = { feature ->
-                        pendingFeatureName = feature.name
-                        category = feature.categories.firstOrNull() ?: "未分类"
+                    onPick = { meta ->
+                        pendingFeatureName = meta.name
+                        category = meta.categories.firstOrNull() ?: "未分类"
                     },
                 )
             }
@@ -622,7 +636,7 @@ internal fun HomeSheetHost(
  */
 private fun LazyListScope.CategoryFeatureItems(
     category: String,
-    allItems: List<BaseFeature>,
+    allItems: List<FeatureMeta>,
     switchStates: SnapshotStateMap<String, Boolean>,
 ) {
     // allItems 已排除内部 API 与当前版本不适用项，这里只按分类筛。
@@ -643,13 +657,13 @@ private fun LazyListScope.CategoryFeatureItems(
             MasterSwitchRow(modifier = Modifier.padding(bottom = 4.dp))
         }
     }
-    itemsIndexed(items, key = { _, feature -> feature.name }) { index, feature ->
-        // 行间分隔线由 groupedCardItem 自己画（一张卡只一条），这里不再叠加 SoftDivider。
+    itemsIndexed(items, key = { _, meta -> meta.name }) { index, meta ->
+        // 行进入组合区才取实例；未滚动到的功能不创建。
         CatRow(
-            item = feature,
-            checked = switchStates[feature.name]
-                ?: ((feature as? SwitchFeature)?.effectiveEnabled == true),
-            onCheckedChange = { switchStates[feature.name] = it },
+            item = featureFor(meta),
+            checked = switchStates[meta.name]
+                ?: meta.enabledByPreference(),
+            onCheckedChange = { switchStates[meta.name] = it },
             modifier = Modifier.groupedCardItem(index, items.size, dividerStart = 14.dp),
         )
     }
@@ -699,10 +713,11 @@ private fun MasterSwitchRow(modifier: Modifier = Modifier) {
 
 /** 密友功能分类总开关：即时启动/停止该分类下所有功能（总开关默认关闭，启动时不会加载）。 */
 private fun applyHiddenContactsMasterSwitch(enabled: Boolean) {
-    toggleableFeatures
+    toggleableMetas
         .filter { SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in it.categories }
-        .forEach { feature ->
+        .forEach { meta ->
             runCatching {
+                val feature = featureFor(meta)
                 if (enabled) feature.startup() else feature.disable()
             }
         }
@@ -710,17 +725,17 @@ private fun applyHiddenContactsMasterSwitch(enabled: Boolean) {
 
 /** 半屏卡片里的功能清单（点一行进入它所属分类的二级清单）。 */
 private fun LazyListScope.FeatureSheetItems(
-    items: List<BaseFeature>,
-    onPick: (BaseFeature) -> Unit,
+    items: List<FeatureMeta>,
+    onPick: (FeatureMeta) -> Unit,
 ) {
-    itemsIndexed(items, key = { _, feature -> feature.name }) { index, feature ->
-        val on = (feature as? SwitchFeature)?.effectiveEnabled == true
+    itemsIndexed(items, key = { _, meta -> meta.name }) { index, meta ->
+        val on = meta.enabledByPreference()
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 // 与分类二级清单同一套：一张卡一圈轮廓 + 行间一条线，不再每行一张小卡。
                 .groupedCardItem(index, items.size, dividerStart = 14.dp)
-                .clickable { onPick(feature) }
+                .clickable { onPick(meta) }
                 .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -733,14 +748,14 @@ private fun LazyListScope.FeatureSheetItems(
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = feature.name,
+                    text = meta.name,
                     fontSize = 14.sp,
                     color = WxPalette.textPrimary(),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = feature.categories.firstOrNull() ?: "未分类",
+                    text = meta.categories.firstOrNull() ?: "未分类",
                     fontSize = 11.sp,
                     color = WxPalette.textSecondary(),
                     maxLines = 1,
@@ -782,7 +797,7 @@ private fun HomeCard(
 }
 
 @Composable
-private fun ActivationCard(onOpenHealth: () -> Unit) {
+private fun ActivationCard(onOpenHealth: () -> Unit, sheetOpen: Boolean) {
     var resolving by remember { mutableStateOf(FeaturesLoader.isResolving) }
     var progress by remember { mutableStateOf(FeaturesLoader.resolutionProgress) }
     var refreshKey by remember { mutableStateOf(0) }
@@ -797,9 +812,11 @@ private fun ActivationCard(onOpenHealth: () -> Unit) {
             wasResolving = nowResolving
         }
     }
-    // 自检数据读的是 DexKit 缓存，不会触发重新扫描，因此可以在组合期直接取；
-    // 适配结束后 refreshKey 变化，重新读一次最新锚点。
-    val anchors = remember(refreshKey) { ModuleDiagnostics.anchors() }
+    // 自检数据读的是 DexKit 缓存，不会触发重新扫描，因此可以在组合期直接取：
+    // - refreshKey：适配结束后重读一次；
+    // - sheetOpen：半屏里改开关会让对应功能被实例化/解析，关掉半屏要重算一次 ——
+    //   否则分母（已实例化且尝试过解析的功能数）会停在上次实例化的集合上，开关开完回到主页数字不动。
+    val anchors = remember(refreshKey, sheetOpen) { ModuleDiagnostics.anchors() }
     val (okCount, totalCount) = ModuleDiagnostics.anchorStats(anchors)
     // 与自检页同一口径：解析不到、且没有「已由新路径替代 / 微信已移除」说明的，才算待适配。
     val pending = anchors.count { it.needsAdaptation() }
@@ -842,8 +859,10 @@ private fun ActivationCard(onOpenHealth: () -> Unit) {
                             if (p != null) "正在适配微信版本 · ${p.first}/${p.second}"
                             else "正在适配微信版本…"
                         }
-                        healthy -> "自检正常 · 已解析 $okCount/$totalCount"
-                        else -> "自检：$pending 项待适配 · 已解析 $okCount/$totalCount"
+                        // 分母是「已实例化的功能」（只有它们才有锚点状态），不是设置页的功能总数；
+                        // 写清楚范围，避免和自检页的「功能总数 288」放在一起被读成同一个数。
+                        healthy -> "自检正常 · 已解析 $okCount/$totalCount（已启用功能）"
+                        else -> "自检：$pending 项待适配 · 已解析 $okCount/$totalCount（已启用功能）"
                     },
                     fontSize = 12.sp,
                     color = WxPalette.textSecondary(),

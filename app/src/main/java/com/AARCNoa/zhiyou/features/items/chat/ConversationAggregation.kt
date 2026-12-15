@@ -65,8 +65,8 @@ import com.AARCNoa.zhiyou.features.api.core.models.SelfProfileField
 import com.AARCNoa.zhiyou.features.api.core.WeDatabaseListenerApi
 import com.AARCNoa.zhiyou.features.api.core.models.IWeContact
 import com.AARCNoa.zhiyou.features.api.ui.WeStartActivityApi
-import com.AARCNoa.zhiyou.features.api.ui.WeMainActivityBeautifyApi
 import com.AARCNoa.zhiyou.features.core.ClickableFeature
+import com.AARCNoa.zhiyou.features.core.BaseFeature
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.features.items.chat.ConversationAggregation.syncFoldersToDatabase
 import com.AARCNoa.zhiyou.features.items.contacts.CustomLocalFriendAvatars
@@ -99,6 +99,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
@@ -121,6 +122,10 @@ object ConversationAggregation : ClickableFeature(),
         "ConversationAggregation:methodRecyclerOnBind" to "未被使用的旧定义（无调用点）",
         "ConversationAggregation:methodSupportRecyclerOnBind" to "同上",
     )
+
+    /** 文件夹头像复用该功能的渲染 hook；提前把它的 dex 缓存纳入启动读取/后台适配。 */
+    override val dexDependencies: List<BaseFeature>
+        get() = listOf(CustomLocalFriendAvatars)
 
     private const val FOLDER_CONFIG_MENU_ID = 0x0721C0DE
     private const val MOVE_TO_FOLDER_MENU_ID = 777021
@@ -187,8 +192,87 @@ object ConversationAggregation : ClickableFeature(),
     /** 归拢文件夹标题蓝色 */
     private val MENTION_TITLE_BLUE: Int get() = parseColor(folderTitleColor, DEFAULT_TITLE_COLOR)
     private val MENTION_MEMBER: Int get() = parseColor(mentionMemberColor, DEFAULT_MEMBER_COLOR)
-    private val MEMBER_PAREN_REGEX = Regex("[（(][^（）()]+[）()]")
-    private val CHAT_COUNT_REGEX = Regex("\\[[^\\]]*\\u4e2a(?:\\u804a\\u5929|\\u6d88\\u606f)\\]")
+    // 归拢标记只认这几个固定串。集中在一处，避免每个调用点各写一份字面量/正则。
+    private const val MARK_AT_ME = "[有人@我]"
+    private const val MARK_AT_ALL = "[@全体]"
+    private const val MARK_ALL = "[全体]"
+    private const val MARK_SELF = "[自己]"
+    private const val CHAT_COUNT_TAIL = "个聊天]"
+    private const val MSG_COUNT_TAIL = "个消息]"
+
+    private fun hasChatCountTail(text: String, close: Int): Boolean =
+        text.startsWith(CHAT_COUNT_TAIL, close - 3) || text.startsWith(MSG_COUNT_TAIL, close - 3)
+
+    /**
+     * 单次扫描括号对判断是否含归拢标记。
+     *
+     * 原先每个 TextView 要跑 4 个 `contains` + 1 个正则；摘要在 bind/draw 热路径上会被
+     * 反复检查，正则的 Matcher 分配成为主要开销。这里只扫 `[`/`]` 对，普通标题/时间/
+     * 未读数没有 `[`，一次 `indexOf` 就返回。
+     */
+    private fun containsAggMarker(text: String): Boolean {
+        var open = text.indexOf('[')
+        while (open >= 0) {
+            val close = text.indexOf(']', open + 1)
+            if (close < 0) return false
+            val len = close - open + 1
+            when {
+                len == 6 && text.startsWith(MARK_AT_ME, open) -> return true
+                len == 5 && text.startsWith(MARK_AT_ALL, open) -> return true
+                len == 4 && (text.startsWith(MARK_ALL, open) || text.startsWith(MARK_SELF, open)) -> return true
+                close - open >= 4 && hasChatCountTail(text, close) -> return true
+            }
+            open = text.indexOf('[', open + 1)
+        }
+        return false
+    }
+
+    private fun containsChatCount(text: String): Boolean {
+        var open = text.indexOf('[')
+        while (open >= 0) {
+            val close = text.indexOf(']', open + 1)
+            if (close < 0) return false
+            if (close - open >= 4 && hasChatCountTail(text, close)) return true
+            open = text.indexOf('[', open + 1)
+        }
+        return false
+    }
+
+    private fun findChatCountRange(text: String): IntRange? {
+        var open = text.indexOf('[')
+        while (open >= 0) {
+            val close = text.indexOf(']', open + 1)
+            if (close < 0) return null
+            if (close - open >= 4 && hasChatCountTail(text, close)) return open..close
+            open = text.indexOf('[', open + 1)
+        }
+        return null
+    }
+
+    /** 与旧 `MEMBER_PAREN_REGEX.find` 等价：第一个内部不含任何括号的 `（…）`/`(…)`。 */
+    private fun findMemberRange(text: String): IntRange? {
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            if (c != '（' && c != '(') {
+                i++
+                continue
+            }
+            var j = i + 1
+            while (j < text.length) {
+                val n = text[j]
+                if (n == '（' || n == '(' || n == '）' || n == ')') break
+                j++
+            }
+            // 旧正则收尾字符类是 `[）()]`，它同时接受半角 `(`；这里保持完全一致，
+            // 避免优化顺带改变历史文本的匹配范围。
+            if (j > i + 1 && j < text.length &&
+                (text[j] == '）' || text[j] == ')' || text[j] == '(')
+            ) return i..j
+            i++
+        }
+        return null
+    }
 
     // 归拢配置按账号隔离：每个账号独立配置文件，避免切换账号后
     // 显示其他账号的归拢文件夹（成员存的是该账号的联系人/群聊）。
@@ -335,6 +419,19 @@ object ConversationAggregation : ClickableFeature(),
     @Volatile
     private var foldersCacheWxid: String? = null
 
+    /**
+     * 配置文件存在但解析失败（例如进程被强停时正好在写盘）。
+     *
+     * 这种情况下**绝不能**把「读不到」当成「用户删光了文件夹」：否则下一次 reconcile
+     * 会把数据库里的文件夹行和成员 parentRef 全部删掉，配置又已经被截断，就真的找不回来。
+     */
+    @Volatile
+    private var foldersConfigUnreadable = false
+
+    /** 用户本次显式删除了最后一个文件夹；只有它允许 reconcile 清空数据库里的文件夹行。 */
+    @Volatile
+    private var foldersClearedByUser = false
+
     /** 当前账号 wxid 缓存：每个 rconversation 更新都会走 loadFolders，避免每次都做反射查询。 */
     @Volatile
     private var cachedAccountWxid: String? = null
@@ -406,7 +503,6 @@ object ConversationAggregation : ClickableFeature(),
         hookMainUiRefresh()
         WeLogger.d(TAG, "onEnable: after hookMainUiRefresh")
         diag("onEnable: after hookMainUiRefresh")
-        hookColdStartResidualRecovery()
         hookOpenFolder()
         WeLogger.d(TAG, "onEnable: after hookOpenFolder")
         diag("onEnable: after hookOpenFolder")
@@ -497,6 +593,8 @@ object ConversationAggregation : ClickableFeature(),
             foldersCache = null
             foldersCacheWxid = null
             cachedAccountWxid = null
+            foldersConfigUnreadable = false
+            foldersClearedByUser = false
             folderMembersCache.clear()
             avatarFallbackCache.clear()
             if (WeDatabaseApi.isReady && isFolderSchemaReady()) {
@@ -528,91 +626,9 @@ object ConversationAggregation : ClickableFeature(),
         }
     }
 
-    /**
-     * 冷启动残留回收。
-     *
-     * 归拢把成员会话的 parentRef 改写成文件夹 id、并在 rconversation/rcontact/img_flag
-     * 里插入文件夹行 —— 这些都是**写进微信库的持久状态**，微信自己就认 parentRef，
-     * 所以模块在不在它都照样折叠成员。而唯一的清理入口 [releaseAllFolders] 只挂在
-     * `onDisable` 上：用户在管理器里取消勾选本模块时，模块一行代码都不跑，残留就永远
-     * 留在库里 —— 表现为几百个会话从主页消失、只剩几个空壳文件夹。
-     *
-     * 这里把回收挂到 [WeMainActivityBeautifyApi.methodDoOnCreate]（每次冷启动必跑），
-     * 不再依赖 `onDisable`。
-     */
-    private fun hookColdStartResidualRecovery() {
-        runCatching {
-            WeMainActivityBeautifyApi.methodDoOnCreate.hookAfter {
-                recoverResidualFolders()
-            }
-        }.onFailure {
-            WeLogger.w(TAG, "残留回收 hook 安装失败（不影响其他功能）", it)
-        }
-    }
-
-    /**
-     * 释放库里残留的归拢痕迹。
-     *
-     * 与 [releaseAllFolders] 的区别：后者是「用户主动关闭归拢」的正常路径，这里只关心
-     * **库里是否还有残留** —— 有就清，没有就什么也不做。所以本函数**不依赖 isEnabled**：
-     * 正常启用的归拢，其文件夹行会被下次 [syncFoldersToDatabase] 重建，清了也不影响。
-     *
-     * 不能只在首次启动跑一次：用户可能先回退旧版本模块又切回来，所以每次冷启动都查一次
-     * （代价是一条 SELECT COUNT，可忽略）。
-     */
-    private fun recoverResidualFolders() {
-        // DB 未就绪就等下次冷启动。这是唯一允许失败的路径：残留不会自己消失，
-        // 但此刻强行操作会拿到空结果或报错，反而危险。
-        if (!WeDatabaseApi.isReady) {
-            WeLogger.w(TAG, "残留回收: DB 未就绪，跳过（下次冷启动重试）")
-            return
-        }
-
-        runCatching {
-            val folderRows = mutableListOf<String>()
-            withQueryRewriteSuppressed {
-                WeDatabaseApi.rawQuery(
-                    "SELECT ${ConversationTable.USERNAME} FROM ${ConversationTable.NAME} WHERE ${ConversationTable.USERNAME} LIKE ?",
-                    arrayOf("$FOLDER_PREFIX%")
-                ).use { c ->
-                    while (c.moveToNext()) folderRows += c.getString(0)
-                }
-            }
-
-            if (folderRows.isEmpty()) return@runCatching
-
-            val foldedCount = withQueryRewriteSuppressed {
-                WeDatabaseApi.rawQuery(
-                    "SELECT COUNT(*) FROM ${ConversationTable.NAME} WHERE ${ConversationTable.PARENT_REF} LIKE ?",
-                    arrayOf("$FOLDER_PREFIX%")
-                ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
-            }
-
-            if (foldedCount == 0) return@runCatching
-
-            WeLogger.w(
-                TAG,
-                "残留回收: 发现残留文件夹=${folderRows.size} 被折叠会话=$foldedCount，开始释放"
-            )
-
-            withQueryRewriteSuppressed {
-                if (!isFolderSchemaReady()) {
-                    WeLogger.e(TAG, "残留回收: schema 未就绪，放弃（下次冷启动重试）")
-                    return@withQueryRewriteSuppressed
-                }
-                WeDatabaseApi.runBatch { clearStaleFolderMappings() }
-            }
-            membersByFolder = emptyMap()
-            folderByMember = emptyMap()
-            folderMembersCache.clear()
-            avatarFallbackCache.clear()
-
-            WeConversationApi.reloadConversations()
-            WeLogger.i(TAG, "残留回收: 已释放 $foldedCount 个会话，它们应已回到主页")
-        }.onFailure {
-            WeLogger.e(TAG, "残留回收失败（不影响其他功能）", it)
-        }
-    }
+    // 冷启动不再做“残留回收”：旧实现每次冷启动都会清空所有成员的 parentRef 和文件夹行，
+    // 再靠配置文件重建；配置一旦为空/损坏（强停写坏、被覆盖），文件夹就永久消失。
+    // 释放只保留“用户主动关闭功能”这一条路径（releaseAllFolders）。
 
     override fun onClick(context: ComponentActivity) {
         showManagerDialog(context)
@@ -967,7 +983,8 @@ object ConversationAggregation : ClickableFeature(),
     private fun hookConversationPages() {
         ConvBoxServiceConversationUI::class.hookBeforeOnCreate {
             val activity = thisObject as? Activity ?: return@hookBeforeOnCreate
-            activeFolderId = readFolderIdFromIntent(activity.intent) ?: activeFolderId
+            // 以本次 intent 为准；拿不到 folderId 时必须清空，不能沿用上一个文件夹。
+            activeFolderId = readFolderIdFromIntent(activity.intent)
         }
 
         // 成员聊天返回容器时，系统使用的是聊天页的退出动画；只关容器页的 windowAnimations
@@ -986,17 +1003,34 @@ object ConversationAggregation : ClickableFeature(),
             WeLogger.d(TAG, "activity transition guard installed")
         }.onFailure { WeLogger.w(TAG, "activity transition guard failed", it) }
 
-        BaseConversationUI::class.reflekt().apply {
-            firstMethod("onResume").hookAfter {
-                val activity = thisObject as? BaseConversationUI ?: return@hookAfter
-                activeFolderId = activeFolderId ?: readFolderIdFromIntent(activity.intent)
-                configureFolderActivity(activity)
-            }
+        // activeFolderId 只能代表“当前正在看的归拢容器”。之前只在 onDestroy 清空，
+        // 容器被 pause/留在返回栈时，主页刷新会继续按上一个文件夹改写查询，出现旧组闪现。
+        // 这里按容器 Activity 的生命周期收口：resume 时从 intent 恢复，pause/destroy 时立即清空。
+        runCatching {
+            val folderLifecycleGuard = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: XC_MethodHook.MethodHookParam) {
+                    val activity = param.thisObject as? ConvBoxServiceConversationUI ?: return
+                    when (param.method.name) {
+                        "onResume" -> {
+                            activeFolderId = readFolderIdFromIntent(activity.intent)
+                            configureFolderActivity(activity)
+                        }
 
-            firstMethod("onDestroy").hookAfter {
-                activeFolderId = null
+                        "onPause", "onDestroy" -> activeFolderId = null
+                    }
+                }
             }
-        }
+            de.robv.android.xposed.XposedBridge.hookAllMethods(
+                Activity::class.java, "onResume", folderLifecycleGuard,
+            )
+            de.robv.android.xposed.XposedBridge.hookAllMethods(
+                Activity::class.java, "onPause", folderLifecycleGuard,
+            )
+            de.robv.android.xposed.XposedBridge.hookAllMethods(
+                Activity::class.java, "onDestroy", folderLifecycleGuard,
+            )
+            WeLogger.d(TAG, "folder lifecycle guard installed")
+        }.onFailure { WeLogger.w(TAG, "folder lifecycle guard failed", it) }
     }
 
     /** 会话页离开时取消窗口转场，避免返回文件夹时露出一帧灰遮罩/整页下沉。 */
@@ -1424,8 +1458,10 @@ object ConversationAggregation : ClickableFeature(),
             val tf = android.widget.TextView::class.java.getDeclaredField("mTransformedText")
             tf.isAccessible = true
             tf.set(tv, spannable)
+            // 只换颜色 span，不改文本长度/字体度量，不需要 requestLayout。
+            // 这个方法是 RecyclerView bind 热路径，requestLayout 会插进微信正在进行的
+            // 布局流程，放大列表 measure/re-layout 竞态（曾触发 scrapOrRecycleView NPE）。
             tv.invalidate()
-            tv.requestLayout()
         }.onFailure { WeLogger.w(TAG, "setTextSpanDirect failed", it) }
     }
 
@@ -1456,7 +1492,7 @@ object ConversationAggregation : ClickableFeature(),
                     if (isAggSummary(text)) {
                         args[0] = tintAggSummary(text, (thisObject as? View)?.context)
                     }
-                    if (CHAT_COUNT_REGEX.containsMatchIn(text)) {
+                    if (containsChatCount(text)) {
                         tintFolderTitle(thisObject as? View, text)
                     }
                 }
@@ -1484,6 +1520,15 @@ object ConversationAggregation : ClickableFeature(),
             // folderTitleNames()/adaptNight() 是纯浪费（前者还有 volatile 读）。
             val names = folderTitleNames()
             val tintColor = adaptNight(root.context, MENTION_TITLE_BLUE)
+            // bind 阶段已记录标题 TextView：每帧先查这一处，命中就不必再 BFS 整行。
+            val taggedTitle = root.getTag(TAG_KEY_TITLE_TV) as? TextView
+            if (taggedTitle != null) {
+                val t = taggedTitle.text?.toString()?.trim().orEmpty()
+                if (t.isNotEmpty() && names.contains(t)) {
+                    if (taggedTitle.currentTextColor != tintColor) taggedTitle.setTextColor(tintColor)
+                    return
+                }
+            }
             val queue = java.util.ArrayDeque<View>()
             queue.add(root)
             var guard = 0
@@ -1559,7 +1604,7 @@ object ConversationAggregation : ClickableFeature(),
     /** Fallback for cache-adapter rows: tint the row title with folder-title color */
     private fun tintFolderTitle(summaryView: View?, text: String) {
         if (summaryView == null) { diag("tintFolderTitle: summaryView null"); return }
-        if (!CHAT_COUNT_REGEX.containsMatchIn(text)) return
+        if (!containsChatCount(text)) return
         diag("tintFolderTitle: start sv=" + summaryView.javaClass.simpleName)
         runCatching {
             var v: View? = summaryView
@@ -1601,8 +1646,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     /** 归拢摘要标记判断 */
-    private fun isAggSummary(text: String): Boolean =
-        text.contains("[有人@我]") || text.contains("[全体]") || text.contains("[@全体]") || text.contains("[自己]") || CHAT_COUNT_REGEX.containsMatchIn(text)
+    private fun isAggSummary(text: String): Boolean = containsAggMarker(text)
 
     /** 归拢摘要 Spannable 上色：蓝 [有人@我]/[全体]、黄 [N个聊天]（其余保持微信原生颜色） */
     private fun tintAggSummary(text: String, ctx: Context?): CharSequence {
@@ -1613,10 +1657,10 @@ object ConversationAggregation : ClickableFeature(),
         if (allIdx >= 0) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_RED)), allIdx, text.indexOf(']', allIdx) + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         val selfIdx = text.indexOf("[自己]")
         if (selfIdx >= 0 && mentionSelfEnabled) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_GREEN)), selfIdx, selfIdx + "[自己]".length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-        val m = CHAT_COUNT_REGEX.find(text)
-        if (m != null) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_YELLOW)), m.range.first, m.range.last + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-        val member = MEMBER_PAREN_REGEX.find(text)
-        if (member != null && mentionMemberEnabled) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_MEMBER)), member.range.first, member.range.last + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val chat = findChatCountRange(text)
+        if (chat != null) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_YELLOW)), chat.first, chat.last + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val member = findMemberRange(text)
+        if (member != null && mentionMemberEnabled) sp.setSpan(ForegroundColorSpan(adaptNight(ctx, MENTION_MEMBER)), member.first, member.last + 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         return sp
     }
 
@@ -1633,25 +1677,9 @@ object ConversationAggregation : ClickableFeature(),
     // 在 Item 根 View dispatchDraw 之后用 Canvas 叠加彩色标签（蓝 [有人@我]/[全体]、黄 [N个聊天]），
     // 彩色文字盖在灰色文字上方。bind 阶段（getView）给 Item 根 setTag，无需向上遍历父布局。
 
-    /** Item 根 View 的 Tag key：标记归拢虚拟行 */
-    private const val TAG_KEY_VIRTUAL = 0x5A110001
-    /** Item 根 View 的 Tag key：归拢摘要着色状态 */
-    private const val TAG_KEY_STATE = 0x5A110002
-    /** Item 根 View 的 Tag key：内部摘要 NoMeasuredTextView 引用 */
-    private const val TAG_KEY_SUMMARY_TV = 0x5A110003
     /** Item 根 View 的 Tag key：内部标题 TextView 引用（文件夹标题染蓝） */
     private const val TAG_KEY_TITLE_TV = 0x5A110004
     private const val TAG_KEY_TITLE_ORIG = 0x5A110005
-
-    /** 归拢摘要着色状态（bind 阶段解析，onDraw 阶段直接读取） */
-    private class MergeUiState(
-        val atAll: Boolean,
-        val atMe: Boolean,
-        val self: Boolean,
-        val chatCount: Int,
-        val memberName: String?,
-        val fullText: String
-    )
 
     /** 已 hook dispatchDraw 的 Item 根类（去重） */
     private val hookedItemDrawClasses = java.util.Collections.synchronizedSet(java.util.HashSet<Class<*>>())
@@ -1718,41 +1746,28 @@ object ConversationAggregation : ClickableFeature(),
             runCatching {
                 val queue = java.util.ArrayDeque<View>()
                 queue.add(root)
-                var summaryTv: TextView? = null
+                var hasSummary = false
                 var titleTv: TextView? = null
-                var fullText = ""
                 while (queue.isNotEmpty()) {
                     val v = queue.removeFirst()
                     if (v is TextView) {
                         val t = v.text?.toString().orEmpty()
+                        // 每个 TextView 只解析一次；原先标题判断和摘要判断各跑一遍完整扫描。
+                        val hasAgg = containsAggMarker(t)
                         // 标题：非摘要、含文字（排除未读数角标等纯数字/时间控件）、字号最大的 TextView
-                        if (!isAggSummary(t) && t.any { it.isLetter() } && (titleTv == null || v.textSize > titleTv.textSize)) {
+                        if (!hasAgg && t.any { it.isLetter() } && (titleTv == null || v.textSize > titleTv.textSize)) {
                             titleTv = v
                         }
                         // 归拢摘要标记命中即识别（摘要控件不限于 NoMeasuredTextView）
-                        if (isAggSummary(t) && summaryTv == null) {
-                            summaryTv = v
-                            fullText = t
-                        }
+                        if (hasAgg && !hasSummary) hasSummary = true
                     }
                     if (v is ViewGroup) for (i in 0 until v.childCount) queue.addLast(v.getChildAt(i))
                 }
-                if (summaryTv == null && fullText.isEmpty()) {
-                    root.setTag(TAG_KEY_VIRTUAL, null)
-                    root.setTag(TAG_KEY_STATE, null)
-                    root.setTag(TAG_KEY_SUMMARY_TV, null)
+                if (!hasSummary) {
                     root.setTag(TAG_KEY_TITLE_TV, null)
+                    root.setTag(TAG_KEY_TITLE_ORIG, null)
                     return
                 }
-                val atAll = fullText.contains("[全体]") || fullText.contains("[@全体]")
-                val atMe = fullText.contains("[有人@我]")
-                val chatCount = runCatching {
-                    CHAT_COUNT_REGEX.find(fullText)?.value
-                        ?.trim('[', ']')?.replace("个聊天", "")?.replace("个消息", "")?.toIntOrNull() ?: 0
-                }.getOrDefault(0)
-                root.setTag(TAG_KEY_VIRTUAL, true)
-                root.setTag(TAG_KEY_STATE, MergeUiState(atAll, atMe, fullText.contains("[自己]"), chatCount, MEMBER_PAREN_REGEX.find(fullText)?.value, fullText))
-                root.setTag(TAG_KEY_SUMMARY_TV, summaryTv)
                 root.setTag(TAG_KEY_TITLE_TV, titleTv)
                 root.setTag(TAG_KEY_TITLE_ORIG, titleTv?.currentTextColor)
                 ensureItemDispatchDrawHook(root.javaClass)
@@ -1806,10 +1821,12 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun tintMention(text: String, ctx: Context?): CharSequence? {
-        val atIdx = text.indexOf("[\u6709\u4eba@\u6211]")
-        val selfIdx = text.indexOf("[自己]")
-        val chatMatch = CHAT_COUNT_REGEX.find(text)
-        if (atIdx < 0 && chatMatch == null && selfIdx < 0) return null
+        // 热路径门禁：没有 `[` 的标题/时间/未读数一次 indexOf 就返回。
+        if (!containsAggMarker(text)) return null
+        val atIdx = text.indexOf(MARK_AT_ME)
+        val selfIdx = text.indexOf(MARK_SELF)
+        val chat = findChatCountRange(text)
+        if (atIdx < 0 && chat == null && selfIdx < 0) return null
         val spannable = SpannableString(text)
         if (atIdx >= 0) {
             spannable.setSpan(
@@ -1823,15 +1840,15 @@ object ConversationAggregation : ClickableFeature(),
             spannable.setSpan(
                 ForegroundColorSpan(MENTION_GREEN),
                 selfIdx,
-                selfIdx + "[自己]".length,
+                selfIdx + MARK_SELF.length,
                 Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
             )
         }
-        if (chatMatch != null) {
+        if (chat != null) {
             spannable.setSpan(
                 ForegroundColorSpan(MENTION_YELLOW),
-                chatMatch.range.first,
-                chatMatch.range.last + 1,
+                chat.first,
+                chat.last + 1,
                 Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
             )
         }
@@ -1850,8 +1867,10 @@ object ConversationAggregation : ClickableFeature(),
             if (v is TextView) {
                 tvCount++
                 hookTextViewClass(v)
-                val text = v.text?.toString().orEmpty()
-                val tinted = tintMention(text, root.context)
+                // 先用 CharSequence 判断，避免给标题/时间/未读数各分配一个 String。
+                val chars = v.text ?: continue
+                if (chars.indexOf('[') < 0) continue
+                val tinted = tintMention(chars.toString(), root.context)
                 if (tinted != null) {
                     hit++
                     v.setText(tinted)
@@ -1974,6 +1993,8 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun configureFolderActivity(activity: BaseConversationUI) {
+        // 只允许归拢容器改标题/菜单；其它会话页 resume 时不能把上一个文件夹的配置刷上去。
+        if (activity !is ConvBoxServiceConversationUI) return
         val folder = folderById(activeFolderId ?: return) ?: return
         activity.setTitle(folder.name)
 
@@ -2013,6 +2034,10 @@ object ConversationAggregation : ClickableFeature(),
 
     private fun reconcileFolders(folders: List<ChatFolder>) {
         if (!WeDatabaseApi.isReady) return
+        if (foldersConfigUnreadable) {
+            WeLogger.w(TAG, "skip folder reconcile: on-disk config is unreadable, keep database rows")
+            return
+        }
         val startedAt = SystemClock.elapsedRealtime()
         lastReconcileAt = startedAt
         lastSqlReconcileAt = startedAt
@@ -2031,6 +2056,15 @@ object ConversationAggregation : ClickableFeature(),
 
                 val desiredFolderIds = folders.mapTo(linkedSetOf()) { it.id }
                 val storedFolderIds = readStoredFolderIds()
+                // 配置为空但库里还有文件夹行：只可能是配置丢了/读坏了，不能当成「用户删光了」。
+                // 用户真正删掉最后一个文件夹时会先置位 foldersClearedByUser，正常放行。
+                if (folders.isEmpty() && storedFolderIds.isNotEmpty() && !foldersClearedByUser) {
+                    WeLogger.e(
+                        TAG,
+                        "refuse to wipe ${storedFolderIds.size} folder row(s): config is empty but not user-cleared"
+                    )
+                    return@withQueryRewriteSuppressed
+                }
                 val removedFolderIds = storedFolderIds - desiredFolderIds
                 val changedOwnerMembers = currentOwners.filter { (member, owner) ->
                     desiredOwners[member] != owner
@@ -2887,7 +2921,9 @@ object ConversationAggregation : ClickableFeature(),
                 onDismiss = onDismiss,
                 onDelete = {
                     val currentFolders = loadFolders()
-                    saveFolders(currentFolders.filterNot { it.id == folder.id })
+                    val remaining = currentFolders.filterNot { it.id == folder.id }
+                    foldersClearedByUser = remaining.isEmpty()
+                    saveFolders(remaining)
                     onFolderDeleted()
                     onDismiss()
                 },
@@ -3376,22 +3412,52 @@ object ConversationAggregation : ClickableFeature(),
         val wxid = currentAccountWxid()
         if (foldersCache != null && foldersCacheWxid == wxid) return foldersCache!!
         val file = foldersFileFor(wxid)
-        val folders = runCatching {
-            if (file.exists()) {
-                decodeFoldersFrom(file)
-            } else if (!wxid.isNullOrBlank() && legacyFoldersFile.exists()) {
-                // 账号首次使用：继承旧的共享配置（一次性迁移），之后各账号独立
-                decodeFoldersFrom(legacyFoldersFile)
-            } else {
-                emptyList()
+        val backup = backupFileFor(file)
+        var unreadable = false
+
+        val folders: List<ChatFolder> = when {
+            file.exists() -> runCatching { decodeFoldersFrom(file) }.getOrElse { error ->
+                WeLogger.e(TAG, "folders config unreadable: $file", error)
+                val recovered = if (backup.exists()) {
+                    runCatching { decodeFoldersFrom(backup) }
+                        .onFailure { WeLogger.e(TAG, "folders backup unreadable: $backup", it) }
+                        .getOrNull()
+                } else {
+                    null
+                }
+                if (recovered != null) {
+                    WeLogger.w(TAG, "restored folders config from backup: ${recovered.size} folders")
+                    saveFoldersTo(file, recovered)
+                    recovered
+                } else {
+                    unreadable = true
+                    emptyList()
+                }
             }
-        }.onFailure {
-            WeLogger.w(TAG, "failed to decode folders config from $file", it)
-        }.getOrDefault(emptyList())
+
+            // 主文件被删/写丢时，备份还在就恢复，不要当成“没有文件夹”。
+            backup.exists() -> runCatching { decodeFoldersFrom(backup) }.getOrElse {
+                unreadable = true
+                emptyList()
+            }.also { recovered ->
+                if (recovered.isNotEmpty()) saveFoldersTo(file, recovered)
+            }
+
+            // 账号首次使用：继承旧的共享配置（一次性迁移），之后各账号独立
+            !wxid.isNullOrBlank() && legacyFoldersFile.exists() ->
+                runCatching { decodeFoldersFrom(legacyFoldersFile) }.getOrElse {
+                    unreadable = true
+                    emptyList()
+                }
+
+            else -> emptyList()
+        }
+
         // 账号文件不存在但继承到了旧配置 -> 落盘到账号文件（一次性迁移）
         if (folders.isNotEmpty() && !file.exists()) {
             saveFoldersTo(file, folders)
         }
+        foldersConfigUnreadable = unreadable
         foldersCache = folders
         foldersCacheWxid = wxid
         return folders
@@ -3406,11 +3472,35 @@ object ConversationAggregation : ClickableFeature(),
             .filter { isFolderId(it.id) && it.name.isNotBlank() }
     }
 
+    private fun backupFileFor(file: Path): Path =
+        file.resolveSibling(file.fileName.toString() + ".bak")
+
+    /**
+     * 原子落盘：先写完整临时文件，再 rename 替换正式文件。
+     *
+     * 原来的 `file.writeText` 会先 TRUNCATE 再写；微信被强停/被系统杀在中间就会留下
+     * 0 字节或半截 JSON，下次启动解码失败 → 被当成“没有文件夹”，进而删掉数据库里的文件夹行。
+     * rename 替换保证任何时刻正式文件要么是旧版本、要么是完整新版本。
+     */
     private fun saveFoldersTo(file: Path, folders: List<ChatFolder>) {
         WeLogger.d(TAG, "saveFoldersTo file=$file count=${folders.size} types=${folders.map { it.name + ":" + it.type }}")
         runCatching {
             val raw = DefaultJson.encodeToString(folders)
-            file.writeText(raw)
+            val tmp = file.resolveSibling(file.fileName.toString() + ".tmp")
+            tmp.writeText(raw)
+
+            // 旧文件仍是合法配置才留作备份，避免把损坏内容当成“最后一版”。
+            if (file.exists() && runCatching { decodeFoldersFrom(file) }.isSuccess) {
+                runCatching {
+                    java.nio.file.Files.copy(file, backupFileFor(file), StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+            runCatching {
+                java.nio.file.Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            }.recoverCatching {
+                // 少数文件系统不支持 ATOMIC_MOVE；退化为同目录替换，仍比直接截断写安全。
+                java.nio.file.Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING)
+            }.getOrThrow()
             WeLogger.d(TAG, "saveFoldersTo OK bytes=${raw.length}")
         }.onFailure {
             WeLogger.e(TAG, "saveFoldersTo failed: $file", it)
@@ -3419,6 +3509,10 @@ object ConversationAggregation : ClickableFeature(),
 
 
     private fun saveFolders(folders: List<ChatFolder>) {
+        if (folders.isEmpty() && foldersConfigUnreadable && !foldersClearedByUser) {
+            WeLogger.w(TAG, "skip saving empty folder list: on-disk config is unreadable")
+            return
+        }
         foldersCache = folders
         foldersCacheWxid = currentAccountWxid()
         folderMembersCache.clear()

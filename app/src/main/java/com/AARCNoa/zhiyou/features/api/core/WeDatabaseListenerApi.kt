@@ -61,6 +61,7 @@ object WeDatabaseListenerApi : ApiFeature() {
         private set
 
     fun addListener(listener: Any) {
+        ensureStarted()
         if (listener is IInsertListener) {
             insertListeners.add(listener)
         }

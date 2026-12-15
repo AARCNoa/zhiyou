@@ -11,8 +11,8 @@ dex 会被 LSPosed 整包映射进每个进程，换 release（R8）包可显著
 
 ## 3. 模块数据在哪？
 
-`/sdcard/Android/data/<宿主包名>/WCX/`（`logs/` `crashes/` `dex_cache/` `assets/` `stickers/`），
-配置在 `/data/data/<宿主包名>/files/mmkv/wekit_prefs`。详见[配置](configuration.md#数据目录)。
+`/sdcard/Android/data/<宿主包名>/cache/wxastore/`（`logs/` `trace/` `dex_cache/` `assets/`），
+配置在 `/data/data/<宿主包名>/files/mmkv/mm_prefs`。详见[配置](configuration.md#数据目录)。
 
 ## 4. 启动一直提示 DEX 适配 / 功能失效
 

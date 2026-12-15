@@ -7,6 +7,7 @@ import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.dexkit.dsl.dexMethod
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import java.lang.reflect.Field
 
 @Feature(name = "阻止微信清理模块数据", categories = ["系统与隐私"], description = "阻止微信「设置 → 存储空间 → 清理」删除模块数据")
@@ -45,7 +46,11 @@ object PreventModuleDataDeletion : SwitchFeature(), IResolveDex {
                 val basePath = basePathField.get(thisObject) as String
 
                 val path = "$basePath/$relPath"
-                if (path.contains(BuildConfig.TAG) || path.contains("Layout Inspect")) {
+                // 数据根已中性化为 wxastore；TAG 仍覆盖迁移期可能残留的 WCX 目录。
+                if (path.contains(KnownPaths.INTERNAL_DIR) ||
+                    path.contains(BuildConfig.TAG) ||
+                    path.contains("Layout Inspect")
+                ) {
                     // 仅当原方法返回 boolean 时才设置 result = true，避免对非 boolean 方法（如 getInstance）造成 ClassCastException
                     if (method is java.lang.reflect.Method) {
                         val returnType = (method as java.lang.reflect.Method).returnType

@@ -4,6 +4,9 @@ import android.content.Context
 import com.AARCNoa.zhiyou.BuildConfig
 import com.AARCNoa.zhiyou.features.api.core.WeDatabaseApi
 import com.AARCNoa.zhiyou.features.api.core.WeMessageApi
+import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
+import com.AARCNoa.zhiyou.features.core.FeatureRuntime
+import com.AARCNoa.zhiyou.features.core.FeaturesLoader
 import com.AARCNoa.zhiyou.features.core.FeaturesProvider
 import com.AARCNoa.zhiyou.utils.HostFramework
 import com.AARCNoa.zhiyou.utils.HostInfo
@@ -61,11 +64,15 @@ internal object ModuleDiagnostics {
     }
 
     /**
-     * 汇总全部已注册的 Dex 锚点。
+     * 汇总本次已加载功能的 Dex 锚点。
      *
      * [filter] 让各页面只取自己关心的部分：除功能名、锚点名，还给到功能所属分类。
      * 按分类取（如「密友功能」整块）比按名字模糊匹配可靠——名字里带「联系人」的功能
      * 不止密友那一个。
+     *
+     * 只统计「已实例化且缓存已就绪」的功能：惰性启动下，未开启的功能不读缓存，
+     * 把它们的占位符当成失效会凭空多出一堆红叉。需要全量自检的页面先读
+     * [FeaturesProvider.ALL_HOOK_ITEMS] 并调用 [FeaturesLoader.ensureAllPrepared]。
      * 返回的是「缓存状态」，不会触发 DexKit 重新扫描，因此可安全在 UI 线程调用。
      */
     fun anchors(
@@ -73,7 +80,8 @@ internal object ModuleDiagnostics {
     ): List<Anchor> {
         val out = mutableListOf<Anchor>()
         runCatching {
-            FeaturesProvider.ALL_HOOK_ITEMS.forEach { feature ->
+            FeatureRuntime.instantiated().forEach { feature ->
+                if (feature is IResolveDex && !FeaturesLoader.wasAttempted(feature)) return@forEach
                 val featureName = runCatching { feature.name }.getOrDefault("未命名功能")
                 val categories = runCatching { feature.categories }.getOrDefault(emptyList())
                 val active = runCatching { feature.isActive }.getOrDefault(false)

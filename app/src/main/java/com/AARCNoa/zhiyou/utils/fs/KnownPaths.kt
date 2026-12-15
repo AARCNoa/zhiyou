@@ -24,6 +24,10 @@ object KnownPaths {
     private const val LEGACY_PREVIOUS_DIR = ".wcc"
     private const val LEGACY_FLAG_DIR = "zhiyou"
 
+    /** 崩溃日志目录名保持中性，避免成为可识别的模块特征。 */
+    private const val CRASH_DIR = "trace"
+    private const val LEGACY_CRASH_DIR = "crashes"
+
     /** 旧版本写过的所有防检测标记名；统一在这里定义，迁移与升级清理共用。 */
     val LEGACY_FLAG_NAMES = listOf(
         "native_anti_detection_explicit_enabled.flag",
@@ -50,9 +54,21 @@ object KnownPaths {
 
     private val hostCacheRoot: Path by lazy { hostRoot / "cache" }
 
+    /** 宿主的外部私有目录（`files/`）：不会被「清除缓存」与低存储回收删除。 */
+    private val hostFilesRoot: Path by lazy { hostRoot / "files" }
+
+    /**
+     * 模块数据根目录。
+     *
+     * 放在宿主 `files/` 而不是 `cache/`：`cache` 整棵会被系统「清除缓存」与低存储回收
+     * 删除，而这里有对话分组、归拢文件夹、自定义头像、主题、红包设置这类**用户数据**，
+     * 丢了不可恢复（dex 缓存丢了只是要重新解析）。老版本把数据放在 `cache/wxastore`，
+     * 首次启动会整棵搬过来（见 [moveOutOfCache]）。
+     */
     val moduleData: Path by lazy {
-        val target = hostCacheRoot / INTERNAL_DIR
+        val target = hostFilesRoot / INTERNAL_DIR
         target.createDirsSafe()
+        moveOutOfCache(hostCacheRoot / INTERNAL_DIR, target)
         purgeLegacy(target)
         target
     }
@@ -85,7 +101,7 @@ object KnownPaths {
      * 崩溃日志必须走最少的依赖独立落盘，不和运行日志共用轮转/清理逻辑。
      */
     val crashLogsDir: Path by lazy {
-        (moduleData / "crashes").createDirsSafe()
+        (moduleData / CRASH_DIR).createDirsSafe()
     }
 
     val downloads: Path by lazy {
@@ -97,6 +113,26 @@ object KnownPaths {
     }
 
     // ── 旧路径清理 ───────────────────────────────────────────────────────────
+
+    /**
+     * 把 `cache/wxastore` 整体搬到 `files/wxastore`。
+     *
+     * 迁移是逐项容错的（[mergeTree]）；只有确认源目录里已经没有任何文件时才删源目录，
+     * 搬失败的文件留在原处，下次启动会再试——不能为了「不留两份」把用户数据删掉。
+     */
+    private fun moveOutOfCache(src: Path, dst: Path) {
+        if (!Files.exists(src)) return
+        val merged = runCatching {
+            Files.createDirectories(dst)
+            mergeTree(src, dst)
+        }.isSuccess
+        if (merged && !hasRegularFiles(src)) deleteTree(src)
+    }
+
+    private fun hasRegularFiles(path: Path): Boolean = runCatching {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return@runCatching false
+        Files.walk(path).use { stream -> stream.anyMatch { Files.isRegularFile(it) } }
+    }.getOrDefault(true)
 
     /**
      * 历史上模块换过三次落盘位置：
@@ -113,20 +149,21 @@ object KnownPaths {
         moveAndDelete(hostCacheRoot / LEGACY_PREVIOUS_DIR, target)
         migrateLegacyFlag(target)
         runCatching { migrateLegacyPublic(downloads) }
-        // 崩溃日志保持根目录独立；上一版如果把 crashes 挪进 logs/，这里搬回根目录。
+        // 崩溃日志目录改名为 trace：旧 crashes 与 logs/crashes 都合并进来。
         // 旧的散落 diag.log 已并入运行日志，直接删除。
         runCatching {
-            val nestedCrashes = target / "logs" / "crashes"
-            if (Files.exists(nestedCrashes)) {
-                val rootCrashes = target / "crashes"
-                Files.createDirectories(rootCrashes)
-                mergeTree(nestedCrashes, rootCrashes)
-                deleteTree(nestedCrashes)
+            val rootCrashes = target / CRASH_DIR
+            listOf(target / LEGACY_CRASH_DIR, target / "logs" / LEGACY_CRASH_DIR).forEach { legacy ->
+                if (Files.exists(legacy)) {
+                    Files.createDirectories(rootCrashes)
+                    mergeTree(legacy, rootCrashes)
+                    deleteTree(legacy)
+                }
             }
             Files.deleteIfExists(target / "diag.log")
             // 日志文件名也去掉模块品牌：wcx-* → log-*，wcx-crash-* → crash-*。
             renamePrefix(target / "logs", "wcx-", "log-")
-            renamePrefix(target / "crashes", "wcx-crash-", "crash-")
+            renamePrefix(target / CRASH_DIR, "wcx-crash-", "crash-")
         }
     }
 

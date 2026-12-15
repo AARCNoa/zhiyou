@@ -1111,7 +1111,7 @@ object BatchDeleteMoments : ClickableFeature(), IResolveDex {
         }
 
         val style = xmlTag(xml, "contentStyle").toIntOrNull()
-        val mediaCount = runCatching { Regex("<media>").findAll(xml).count() }.getOrDefault(0)
+        val mediaCount = countOccurrences(xml, "<media>")
         return when (style) {
             1 -> "文字"
             2 -> if (mediaCount > 1) "图片×$mediaCount" else "图片"
@@ -1133,14 +1133,32 @@ object BatchDeleteMoments : ClickableFeature(), IResolveDex {
                 .map { xmlTag(xml, it) }
                 .firstOrNull { it.isNotBlank() }
                 .orEmpty()
-        }.replace(Regex("\\s+"), " ").trim()
+        }.replace(whitespaceRegex, " ").trim()
         return if (body.length > 60) body.take(60) + "…" else body
+    }
+
+    private val whitespaceRegex = Regex("\\s+")
+    private val xmlTagPatterns = ConcurrentHashMap<String, Regex>()
+
+    /** 字面量子串出现次数；等价于 `Regex("<media>").findAll(xml).count()`，但不编译 pattern。 */
+    private fun countOccurrences(text: String, needle: String): Int {
+        var count = 0
+        var from = 0
+        while (true) {
+            val at = text.indexOf(needle, from)
+            if (at < 0) return count
+            count++
+            from = at + needle.length
+        }
     }
 
     /** 取 XML 里第一个 <tag>…</tag> 的文本（含 CDATA / 常见实体反转义）。 */
     private fun xmlTag(xml: String, tag: String): String = runCatching {
-        Regex("<$tag>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</$tag>", RegexOption.DOT_MATCHES_ALL)
-            .find(xml)?.groupValues?.getOrNull(1)
+        // 原先每行、每个 tag 都重新编译 pattern；缓存后整行摘要实测 2.3x。
+        val pattern = xmlTagPatterns.computeIfAbsent(tag) {
+            Regex("<$it>(?:<!\\[CDATA\\[)?(.*?)(?:\\]\\]>)?</$it>", RegexOption.DOT_MATCHES_ALL)
+        }
+        pattern.find(xml)?.groupValues?.getOrNull(1)
             ?.replace("&lt;", "<")
             ?.replace("&gt;", ">")
             ?.replace("&quot;", "\"")

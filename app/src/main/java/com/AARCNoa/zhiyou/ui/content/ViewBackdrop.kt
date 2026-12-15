@@ -96,6 +96,17 @@ class ViewBackdrop internal constructor(
     // recapture) rather than just recompositing stale render nodes.
     private var version by mutableIntStateOf(0)
 
+    // 最近一次真正录进 layer 的版本与尺寸。drawBackdrop 会被玻璃层的**每一次重绘**调用
+    // （坐标动画、ripple、Compose 重绘都会触发），但源内容只有 version 变化
+    // （OnPreDraw 看到 sourceView.isDirty 才 bump）或 View 尺寸变化时才是新的；
+    // 其余情况沿用图层里已有的像素即可，否则每帧都要把整个 ViewPager 重录一遍。
+    private var recordedVersion = Int.MIN_VALUE
+    private var recordedWidth = 0
+    private var recordedHeight = 0
+
+    // 复用同一个数组：滚动时每帧 new IntArray(2) 是每秒上百个短命对象。
+    private val locationBuffer = IntArray(2)
+
     // Coordinate lookups are done against the source view's window position, so the offset the
     // effect needs doesn't depend on Compose recomposition.
     override val isCoordinatesDependent: Boolean = true
@@ -115,13 +126,18 @@ class ViewBackdrop internal constructor(
 
     /**
      * Records the current pixels of [sourceView] into the backing layer. Returns true if a capture
-     * was performed (so the caller can repaint), false if the view isn't ready yet.
+     * was performed; false if the view isn't ready yet **or** the layer already holds exactly this
+     * version / size (nothing changed, so recapturing would redraw the whole view for nothing).
      */
     internal fun recordSource(): Boolean {
         val view = sourceView ?: return false
         val width = view.width
         val height = view.height
         if (width <= 0 || height <= 0) return false
+        // 内容没变、尺寸没变：图层里已经是当前这一帧的像素，重录只会白烧一次 View.draw()。
+        if (version == recordedVersion && width == recordedWidth && height == recordedHeight) {
+            return false
+        }
 
         graphicsLayer.record(density, layoutDirection, IntSize(width, height)) {
             drawIntoCanvas { canvas ->
@@ -138,6 +154,9 @@ class ViewBackdrop internal constructor(
                 }
             }
         }
+        recordedVersion = version
+        recordedWidth = width
+        recordedHeight = height
         return true
     }
 
@@ -160,13 +179,14 @@ class ViewBackdrop internal constructor(
         // (mViewPager) before this ComposeView, so its display list is already the current frame —
         // unlike an OnPreDrawListener, which would capture the previous frame and freeze the glass
         // on a settled static tab. If the source isn't ready yet, keep whatever was last recorded.
+        // ... 若源内容没有变化（version 未变、尺寸未变），recordSource 会直接复用图层里的像素。
         recordSource()
 
         // Position of the bar (this consumer) relative to the captured source view, i.e. how far
         // into the source the region behind the bar sits. We translate the layer by -offset so that
         // region aligns under the bar.
         val barInWindow = barCoordinates.positionInWindow()
-        val viewLocation = IntArray(2).also { view.getLocationInWindow(it) }
+        val viewLocation = locationBuffer.also { view.getLocationInWindow(it) }
         val offsetX = barInWindow.x - viewLocation[0]
         val offsetY = barInWindow.y - viewLocation[1]
 

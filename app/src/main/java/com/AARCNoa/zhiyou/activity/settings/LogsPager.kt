@@ -91,7 +91,11 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.charset.CodingErrorAction
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import kotlin.io.path.fileSize
 import kotlin.io.path.name
 import kotlin.io.path.readText
@@ -291,26 +295,29 @@ fun LogsPager() {
     // 按 kind 分别存：Crossfade 切换时旧 Tab 还会淡出一会儿，共用一份会让它闪一下空态或换文件。
     val filesByKind = remember { mutableStateMapOf<LogKind, List<Path>>() }
     val selectedByKind = remember { mutableStateMapOf<LogKind, Int>() }
+    // 选择器里的「名字 · 大小」也在列文件的同一个 IO 块里算好：每个文件一次 stat，
+    // 原来是在组合期（主线程）现算的。
+    val fileLabelsByKind = remember { mutableStateMapOf<LogKind, List<String>>() }
     val selectedIndex = selectedByKind[kind] ?: 0
 
     // (Re)list files whenever the tab is shown or a refresh is requested.
     LaunchedEffect(kind, refreshKey) {
-        val result = withContext(Dispatchers.IO) {
-            when (kind) {
+        val (result, labels) = withContext(Dispatchers.IO) {
+            val files = when (kind) {
                 LogKind.RUN -> WeLogger.allLogFiles
                 LogKind.CRASH -> CrashLogsManager.allCrashLogs
             }
+            files to files.map {
+                "${it.name}  ·  ${formatBytesSize(runCatching { it.fileSize() }.getOrDefault(0))}"
+            }
         }
         filesByKind[kind] = result
+        fileLabelsByKind[kind] = labels
         if ((selectedByKind[kind] ?: 0) >= result.size) selectedByKind[kind] = 0
     }
 
     val fileNames = remember(filesByKind[kind]) { filesByKind[kind].orEmpty().map { it.name } }
-    val fileLabels = remember(filesByKind[kind]) {
-        filesByKind[kind].orEmpty().map {
-            "${it.name}  ·  ${formatBytesSize(runCatching { it.fileSize() }.getOrDefault(0))}"
-        }
-    }
+    val fileLabels = fileLabelsByKind[kind].orEmpty()
 
     // 顶栏已删除，这个 behavior 只被 PullToRefresh 用于计算指示器偏移。
     // 关键在 canScroll = { false }：PullToRefresh 内部会无条件调用
@@ -513,6 +520,8 @@ private fun LogTabContent(
 ) {
     // Parsed content of the selected file (type depends on kind).
     var runEntries by remember(kind) { mutableStateOf<List<RunLogEntry>>(emptyList()) }
+    /** 运行日志是否只读了尾部（大文件），列表顶部要说明这件事。 */
+    var runTruncated by remember(kind) { mutableStateOf(false) }
     var crashSections by remember(kind) { mutableStateOf<List<CrashSection>>(emptyList()) }
     var crashTruncated by remember(kind) { mutableStateOf(false) }
     // 点统计卡上的错误/警告时弹出的级别清单（可单条复制、一键复制、点条目跳转定位）
@@ -528,7 +537,8 @@ private fun LogTabContent(
     LaunchedEffect(selectedFile, refreshKey, listed) {
         loading = true
         if (selectedFile == null) {
-            runEntries = emptyList(); crashSections = emptyList(); crashTruncated = false
+            runEntries = emptyList(); runTruncated = false
+            crashSections = emptyList(); crashTruncated = false
             // Only settle to "not loading" once listing is done and there is genuinely no file.
             if (listed) {
                 loading = false
@@ -536,13 +546,19 @@ private fun LogTabContent(
             }
             return@LaunchedEffect
         }
-        val text = withContext(Dispatchers.IO) { readLog(selectedFile) }
+        val content = withContext(Dispatchers.IO) { readLog(selectedFile) }
         when (kind) {
-            LogKind.RUN -> runEntries = withContext(Dispatchers.Default) { parseRunLog(text) }
+            LogKind.RUN -> {
+                runTruncated = content.truncated
+                runEntries = withContext(Dispatchers.Default) { parseRunLog(content.text) }
+            }
+
             LogKind.CRASH -> {
-                // 崩溃日志可能几万行：只预览前 30KB，避免一次性渲染整段文本把日志页卡死。
-                crashTruncated = text.length > CRASH_PREVIEW_CHARS
-                val preview = if (crashTruncated) text.take(CRASH_PREVIEW_CHARS) else text
+                // 崩溃日志可能几万行：只预览最近 30KB，避免一次性渲染整段文本把日志页卡死。
+                // 取尾部而不是头部：报告是按追加顺序写的，最新一次崩溃在文件末尾。
+                runTruncated = false
+                crashTruncated = content.truncated || content.text.length > CRASH_PREVIEW_CHARS
+                val preview = if (crashTruncated) content.text.takeLast(CRASH_PREVIEW_CHARS) else content.text
                 crashSections = withContext(Dispatchers.Default) { parseCrashLog(preview) }
             }
         }
@@ -587,6 +603,16 @@ private fun LogTabContent(
                         if (runEntries.isEmpty() && !loading) {
                             item(key = "empty-run") { LogsEmpty("此日志文件为空") }
                         }
+                        if (runTruncated) {
+                            item(key = "run-truncated") {
+                                Text(
+                                    text = "日志较大，仅显示最近 ${RUN_LOG_TAIL_BYTES / 1024}KB；完整内容请用右上角分享/保存。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         if (runEntries.isNotEmpty()) {
                             // 文件级统计：错误/警告一眼可见，不用滚动逐条找红黄标
                             item(key = "run-stats") {
@@ -621,7 +647,7 @@ private fun LogTabContent(
                         if (crashTruncated) {
                             item(key = "crash-truncated") {
                                 Text(
-                                    text = "日志较大，仅预览前 30KB；完整内容请用右上角分享/保存。",
+                                    text = "日志较大，仅预览最近 30KB；完整内容请用右上角分享/保存。",
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -774,9 +800,47 @@ private fun LogLevelSheet(
     }
 }
 
-/** Reads the full log file (modern devices handle multi-MB logs fine). */
-private fun readLog(file: Path): String =
-    runCatching { file.readText() }.getOrElse { "读取日志失败: ${it.message}" }
+/**
+ * 日志只看文件**尾部**这么多字节。
+ *
+ * 一条 verbose 运行日志能有几 MB：整份读进堆（String，UTF-16 再翻一倍）再全量解析成
+ * `RunLogEntry` 对象，等于在微信进程里常驻「文件大小 × 2~3」的内存，而 LazyColumn
+ * 只是不渲染、不是不持有数据。尾部窗口已经够翻几十屏，且崩溃/异常总是落在最近的日志里。
+ */
+private const val RUN_LOG_TAIL_BYTES = 512L * 1024L
+
+/** 读到的日志正文 + 是否因为只读尾部而不完整。 */
+private class LogText(val text: String, val truncated: Boolean)
+
+/**
+ * 读日志：小文件整份读，大文件只读最后 [RUN_LOG_TAIL_BYTES] 字节。
+ *
+ * 尾部窗口的第一个字符可能切在多字节字符或半行中间 —— 用 REPLACE 解码兜住坏字符，
+ * 再丢掉第一行（一定是半截的），保证解析出来的第一条不会是个残句。
+ */
+private fun readLog(file: Path): LogText = runCatching {
+    val size = file.fileSize()
+    if (size <= RUN_LOG_TAIL_BYTES) {
+        return@runCatching LogText(file.readText(), truncated = false)
+    }
+    val buffer = ByteBuffer.allocate(RUN_LOG_TAIL_BYTES.toInt())
+    FileChannel.open(file, StandardOpenOption.READ).use { channel ->
+        channel.position(size - RUN_LOG_TAIL_BYTES)
+        while (buffer.hasRemaining()) {
+            if (channel.read(buffer) <= 0) break
+        }
+    }
+    buffer.flip()
+    val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    val raw = decoder.decode(buffer).toString()
+    val firstBreak = raw.indexOf('\n')
+    LogText(
+        text = if (firstBreak >= 0) raw.substring(firstBreak + 1) else "",
+        truncated = true,
+    )
+}.getOrElse { LogText("读取日志失败: ${it.message}", truncated = false) }
 // ---------------------------------------------------------------------------
 //  File selector + cards + empty state
 // ---------------------------------------------------------------------------

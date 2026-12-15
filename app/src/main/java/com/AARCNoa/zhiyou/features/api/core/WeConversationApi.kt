@@ -11,7 +11,6 @@ import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.WeLogger
-import com.AARCNoa.zhiyou.utils.android.runOnUiThread
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
@@ -21,6 +20,11 @@ import java.nio.ByteOrder
 object WeConversationApi : ApiFeature(), IResolveDex {
 
     private const val TAG = "WeConversationApi"
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+
+    /** 合并同一轮里的多次 reload：归拢/分组切页会连发几次，逐条刷新只会让列表多闪几次。 */
+    private val reloadToken = Any()
 
     internal val classConversationStorage by dexClass {
         // 两串在这个类里属于**不同方法**（PRAGMA 在构造器、rconversation 在多个查询方法），
@@ -293,14 +297,20 @@ object WeConversationApi : ApiFeature(), IResolveDex {
         // list adapters from a background thread and triggers ListView's
         // "content of the adapter has changed but ListView did not receive a notification"
         // crash. Callers like AggregateChats' folder-refresh run on a worker thread, so
-        // always marshal the notify onto the main thread.
-        runOnUiThread {
-            try {
-                notifyConversationChanged("", 5)
-            } catch (ex: Exception) {
-                WeLogger.w(TAG, "exception while notifying conversation list reload", ex)
-            }
-        }
+        // always marshal the notify onto the main thread. A token-based post coalesces
+        // bursts (group/folder switch fires several reloads) into one next-loop notify.
+        mainHandler.removeCallbacksAndMessages(reloadToken)
+        mainHandler.postAtTime(
+            {
+                try {
+                    notifyConversationChanged("", 5)
+                } catch (ex: Exception) {
+                    WeLogger.w(TAG, "exception while notifying conversation list reload", ex)
+                }
+            },
+            reloadToken,
+            android.os.SystemClock.uptimeMillis(),
+        )
     }
 
     private fun notifyConversationChanged(talker: String, eventType: Int = 3) {

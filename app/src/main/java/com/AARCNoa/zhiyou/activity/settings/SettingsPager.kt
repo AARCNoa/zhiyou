@@ -662,15 +662,22 @@ private fun ClearConfigDialog(show: Boolean, onDismiss: () -> Unit) {
 
 @Composable
 fun LicenseScreen(onBack: () -> Unit) {
-    val libraries = remember {
-        Libs.Builder().withJson(AboutLibrariesProvider.ABOUT_LIBRARIES_JSON).build().libraries
+    // `ABOUT_LIBRARIES_JSON` 是构建期生成的全部依赖清单（几百 KB 的 JSON）：
+    // `Libs.Builder().build()` 要把它整份解析成模型，原来是在**组合期同步**做的，
+    // 打开「开源许可」会先占住主线程。这里放 IO，解析完再进列表（期间显示一行「正在整理」）。
+    val librariesState = produceState<List<Library>?>(initialValue = null) {
+        value = withContext(Dispatchers.IO) {
+            Libs.Builder().withJson(AboutLibrariesProvider.ABOUT_LIBRARIES_JSON).build().libraries
+        }
     }
+    val libraries = librariesState.value
 
     val queryState = rememberTextFieldState()
     val query = queryState.text.toString()
     val filtered = remember(query, libraries) {
-        if (query.isBlank()) libraries
-        else libraries.filter { lib ->
+        val all = libraries.orEmpty()
+        if (query.isBlank()) all
+        else all.filter { lib ->
             lib.name.contains(query, ignoreCase = true) ||
                     lib.developers.any { it.name?.contains(query, ignoreCase = true) == true } ||
                     lib.description?.contains(query, ignoreCase = true) == true
@@ -720,14 +727,31 @@ fun LicenseScreen(onBack: () -> Unit) {
             )
         }
 
-        item {
-            MiuixSmallTitle(
-                text = if (query.isBlank()) "${libraries.size} 个库" else "${filtered.size}/${libraries.size} 个库",
-                modifier = Modifier.padding(top = 6.dp),
-            )
+        if (libraries != null) {
+            item {
+                MiuixSmallTitle(
+                    text = if (query.isBlank()) "${libraries.size} 个库" else "${filtered.size}/${libraries.size} 个库",
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
         }
 
-        if (filtered.isEmpty()) {
+        if (libraries == null) {
+            // 解析完成前不显示「找不到」——那会把「还没读完」说成「没有这个库」。
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 48.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "正在整理依赖清单…",
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+        } else if (filtered.isEmpty()) {
             item {
                 Box(
                     modifier = Modifier

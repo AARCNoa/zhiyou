@@ -1366,6 +1366,15 @@ private fun StickerGridOrEmpty(
             val sticker = keyedSticker.second
             val context = LocalContext.current
             val imageData = sticker.localPath ?: sticker.thumbnailUrl
+            // `ImageRequest` 的 build 要解析一堆默认值 + 拼缓存键；每格每次重组都新建一份，
+            // 既白分配又让 `remember(request)` 的状态被打回 Empty（缩略图闪一下加载圈）。
+            val request = remember(imageData) {
+                stickerImageRequest(
+                    context = context,
+                    data = imageData,
+                    securedObject = sticker.localPath == null && sticker.thumbnailUrl != null,
+                )
+            }
             Box(
                 modifier = Modifier
                     .animateItem()
@@ -1381,11 +1390,7 @@ private fun StickerGridOrEmpty(
                     .padding(2.dp),
             ) {
                 StickerAsyncImage(
-                    request = stickerImageRequest(
-                        context = context,
-                        data = imageData,
-                        securedObject = sticker.localPath == null && sticker.thumbnailUrl != null,
-                    ),
+                    request = request,
                     contentDescription = sticker.customTitle ?: sticker.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
@@ -1608,13 +1613,17 @@ private fun StickerItemReorderContent(
                 Text("已发送 ${sticker.sendCount} 次")
             },
             leadingContent = {
+                // 封面请求按「本地路径」缓存：拖动排序时每一帧都会重组这张卡。
+                val thumbRequest = remember(sticker.localPath) {
+                    stickerImageRequest(context, sticker.localPath, securedObject = false)
+                }
                 Box(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(RoundedCornerShape(6.dp)),
                 ) {
                     StickerAsyncImage(
-                        request = stickerImageRequest(context, sticker.localPath, securedObject = false),
+                        request = thumbRequest,
                         contentDescription = sticker.title,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize(),
@@ -1738,17 +1747,21 @@ private fun StickerPackCatalog(
 @Composable
 private fun StickerPackThumbnail(pack: StickerPack, modifier: Modifier = Modifier) {
     val context = LocalContext.current
+    // 同一个封面只建一次请求：这张缩略图在语音/表情包列表里会随父级重组反复进组合。
+    val request = remember(pack.cover, pack.source) {
+        stickerImageRequest(
+            context,
+            pack.cover,
+            securedObject = pack.source == PanelSource.ONLINE || pack.source == PanelSource.SHARED,
+        )
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))
             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         StickerAsyncImage(
-            request = stickerImageRequest(
-                context,
-                pack.cover,
-                securedObject = pack.source == PanelSource.ONLINE || pack.source == PanelSource.SHARED,
-            ),
+            request = request,
             contentDescription = pack.title,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
@@ -1819,6 +1832,14 @@ private fun StickerPreviewOverlay(
 ) {
     val context = LocalContext.current
     val data = sticker.localPath ?: sticker.imageUrl ?: sticker.thumbnailUrl
+    // 预览大图同理：请求只在换图时重建，不跟着每次重组新建。
+    val request = remember(data) {
+        stickerImageRequest(
+            context,
+            data,
+            securedObject = sticker.localPath == null && data != null,
+        )
+    }
     BackHandler(onBack = onDismiss)
     Box(
         modifier = Modifier
@@ -1836,11 +1857,7 @@ private fun StickerPreviewOverlay(
             verticalArrangement = Arrangement.Center,
         ) {
             StickerAsyncImage(
-                request = stickerImageRequest(
-                    context,
-                    data,
-                    securedObject = sticker.localPath == null && data != null,
-                ),
+                request = request,
                 contentDescription = sticker.customTitle ?: sticker.title,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

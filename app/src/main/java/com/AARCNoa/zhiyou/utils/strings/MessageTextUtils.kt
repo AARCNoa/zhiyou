@@ -17,6 +17,8 @@ private val RICH_CONTENT_MAP = mapOf(
 )
 
 fun String.replaceRichContent(): String {
+    // 模式是 "\[[^]]+]"：没有 '[' 的字符串不可能命中，直接返回，省掉正则引擎与 MatchResult。
+    if (indexOf('[') < 0) return this
     return MAP_REGEX.replace(this) { matchResult ->
         RICH_CONTENT_MAP[matchResult.value] ?: matchResult.value
     }
@@ -134,6 +136,7 @@ private val EMOJI_MAP = mapOf(
 )
 
 fun String.replaceEmojis(): String {
+    if (indexOf('[') < 0) return this
     return MAP_REGEX.replace(this) { matchResult ->
         EMOJI_MAP[matchResult.value] ?: matchResult.value
     }
@@ -143,6 +146,9 @@ private val WXID_PREFIX_REGEX = Regex("""^wxid_[^:]+:\n(.*)$""", setOf(RegexOpti
 private val GENERIC_PREFIX_REGEX = Regex("""^[^:]+:\n(.*)$""", setOf(RegexOption.DOT_MATCHES_ALL))
 
 fun String.stripWxId(): String {
+    // 两个前缀正则都要求出现 ":\n"（"^wxid_[^:]+:\n" / "^[^:]+:\n"）：没有就不可能命中。
+    // 这条判断放在读偏好之前——绝大多数消息都不带发送者前缀，正则与 MMKV 读取都省掉。
+    if (indexOf(":\n") < 0) return this
     val regex = if (Preferences.matchGenericWxIdExp) GENERIC_PREFIX_REGEX else WXID_PREFIX_REGEX
     val match = regex.find(this)
     return match?.groupValues?.get(1) ?: this

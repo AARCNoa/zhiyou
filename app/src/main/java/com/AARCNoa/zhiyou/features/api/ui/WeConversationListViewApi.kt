@@ -17,7 +17,6 @@ import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.ui.utils.findViewByChildIndexes
 import com.AARCNoa.zhiyou.utils.HookParam
 import com.AARCNoa.zhiyou.utils.WeLogger
-import com.AARCNoa.zhiyou.utils.android.runOnUiThread
 import java.lang.ref.WeakReference
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -47,6 +46,9 @@ object WeConversationListViewApi : ApiFeature(), IResolveDex {
     private val listeners = CopyOnWriteArrayList<IBindViewListener>()
     private var latestAdapter: WeakReference<BaseAdapter>? = null
     private var latestListView: WeakReference<ListView>? = null
+
+    private val mainHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val refreshToken = Any()
 
     private val methodLegacyGetView by dexMethod(allowFailure = true) {
         // 8.0.80 适配：ConversationWithCacheAdapter 的 TAG 已从该 Adapter 移走，且 Adapter 本身
@@ -90,13 +92,19 @@ object WeConversationListViewApi : ApiFeature(), IResolveDex {
     }
 
     fun refresh() {
-        runOnUiThread {
-            val adapter = latestAdapter?.get() ?: return@runOnUiThread
-            val listView = latestListView?.get()
-            if (listView != null && listView.adapter !== adapter) return@runOnUiThread
-            dividerCoordinator.applyListView(listView)
-            adapter.notifyDataSetChanged()
-        }
+        mainHandler.removeCallbacksAndMessages(refreshToken)
+        mainHandler.postAtTime(
+            {
+                val adapter = latestAdapter?.get()
+                val listView = latestListView?.get()
+                if (adapter != null && (listView == null || listView.adapter === adapter)) {
+                    dividerCoordinator.applyListView(listView)
+                    adapter.notifyDataSetChanged()
+                }
+            },
+            refreshToken,
+            android.os.SystemClock.uptimeMillis(),
+        )
     }
 
     fun setDividerHidden(owner: Any, hidden: Boolean) {

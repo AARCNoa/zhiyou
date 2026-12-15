@@ -118,7 +118,10 @@ object AiSuggestEngine {
             "今天（" + AiPrompts.dateOf(slice.window.fromSec) + "）"
         }
         // 默认只注入最近 100 条，交付标记让「取更早的记忆」不会把同一批条目灌两遍。
-        val memoryPager = AiMemoryView.pager(profile)
+        // 切分（= 对整份记忆排一次序）在这里算一次，提示词与分页器共用：
+        // 之前 pager 排一遍、suggestUser 里的记忆块又排一遍，同一份记忆被排序两次。
+        val memorySplit = AiMemoryView.of(profile)
+        val memoryPager = AiMemoryView.Pager(memorySplit.earlier)
 
         val system = AiPrompts.suggestSystem(profile, reportEvent = reportEvent)
         // 自动回复：把**今天已经记过的事**带进提示词。
@@ -153,6 +156,7 @@ object AiSuggestEngine {
                     samples = styleSamples(slice.lines),
                     hasImage = imageUrls.isNotEmpty(),
                     reportedEvents = reportedEvents,
+                    memories = memorySplit,
                 ),
                 images = imageUrls,
             ),

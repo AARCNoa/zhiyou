@@ -119,9 +119,11 @@ object GroupDigestScheduler {
      * 「正在总结」时重排会在 2 秒后再触发一次，形成空转。
      */
     private fun handleTrigger(groupId: String) {
-        val config = GroupDigestStore.readConfig(groupId) ?: return
-        if (!config.enabled) return
+        // 闹钟接收器的 onReceive 在**主线程**：原来第一行就在这里 readConfig（读盘 + 解析 JSON），
+        // 群多 / 冷缓存时是几十毫秒的主线程磁盘 IO，正好卡在闹钟唤醒那一帧。整段挪进 IO 协程。
         scope.launch {
+            val config = GroupDigestStore.readConfig(groupId) ?: return@launch
+            if (!config.enabled) return@launch
             val result = GroupDigestRunner.run(groupId)
             if (!result.busy) schedule(groupId)
         }

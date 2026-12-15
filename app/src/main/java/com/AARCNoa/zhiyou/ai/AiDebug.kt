@@ -24,6 +24,9 @@ import kotlinx.serialization.json.JsonArray
  */
 object AiDebug {
 
+    /** 保留的 dump 份数：一次全量整理 20+ 片，40 份够看最近一两轮。 */
+    private const val MAX_DUMPS = 40
+
     /**
      * 写出请求部分。**响应必须用 [appendResponse] 追加到同一个文件**：
      * 只写请求的话，看文件的人会以为「模型没有调工具」——请求里带 tools 只代表
@@ -58,9 +61,26 @@ object AiDebug {
                     "===== system =====\n" + system + "\n\n" +
                     "===== user =====\n" + user + "\n"
             )
+            pruneOldDumps(root)
             WeLogger.i("AiDebug", "提示词已保存：" + file.absolutePath)
             file.absolutePath
         }.getOrNull()
+    }
+
+    /**
+     * 只留最近 [MAX_DUMPS] 份。
+     *
+     * 每份 dump 都含一整片聊天原文（几百 KB），一次全量整理就是二十几片；旧实现只写不删，
+     * debug 包连跑几次就能在 `Download` 里堆出上百 MB，而且这些是聊天原文。
+     */
+    private fun pruneOldDumps(root: java.io.File) {
+        val files = root.listFiles { f -> f.isFile && f.name.endsWith(".txt") }
+            ?.sortedBy { it.lastModified() }
+            ?: return
+        if (files.size <= MAX_DUMPS) return
+        files.take(files.size - MAX_DUMPS).forEach { old ->
+            runCatching { old.delete() }
+        }
     }
 
     /**

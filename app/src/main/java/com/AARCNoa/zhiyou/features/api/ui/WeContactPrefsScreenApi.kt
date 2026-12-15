@@ -47,6 +47,7 @@ object WeContactPrefsScreenApi : ApiFeature() {
     private val providers = CopyOnWriteArrayList<IContactInfoProvider>()
 
     fun addProvider(provider: IContactInfoProvider) {
+        ensureStarted()
         providers.addIfAbsent(provider)
     }
 

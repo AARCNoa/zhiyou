@@ -118,16 +118,35 @@ object MomentsKeywordFilter : ClickableFeature() {
         val friendWxId: String = ""
     )
 
+    private class DecodedConfig<T>(val raw: String, val value: T)
+
+    /**
+     * 布局/滚动回调里每次都会取一次配置；原先每次都反序列化整份 JSON（实测 ~2.7µs/次），
+     * 滚动时每秒几十次。缓存 key 用原始 JSON 文本，配置一变 key 就不匹配，无需手动失效。
+     */
+    @Volatile
+    private var keywordGroupsCache: DecodedConfig<List<KeywordGroup>>? = null
+    @Volatile
+    private var whitelistFriendsCache: DecodedConfig<Set<String>>? = null
+
     private fun getKeywordGroups(): List<KeywordGroup> {
-        return runCatching {
-            json.decodeFromString<List<KeywordGroup>>(keywordGroupsJson)
+        val raw = keywordGroupsJson
+        keywordGroupsCache?.let { if (it.raw == raw) return it.value }
+        val groups = runCatching {
+            json.decodeFromString<List<KeywordGroup>>(raw)
         }.getOrDefault(emptyList())
+        keywordGroupsCache = DecodedConfig(raw, groups)
+        return groups
     }
 
     private fun getWhitelistFriends(): Set<String> {
-        return runCatching {
-            json.decodeFromString<Set<String>>(whitelistFriendsJson)
+        val raw = whitelistFriendsJson
+        whitelistFriendsCache?.let { if (it.raw == raw) return it.value }
+        val whitelist = runCatching {
+            json.decodeFromString<Set<String>>(raw)
         }.getOrDefault(emptySet())
+        whitelistFriendsCache = DecodedConfig(raw, whitelist)
+        return whitelist
     }
 
     // ==================== 生命周期 ====================
@@ -140,6 +159,8 @@ object MomentsKeywordFilter : ClickableFeature() {
     override fun onDisable() {
         WeLogger.i(TAG, "朋友圈关键词屏蔽: 已关闭")
         attachedRoots.clear()
+        // BaseFeature.disable() 已经摘掉了 hook；复位后再次开启才能重新安装。
+        timelineHooksInstalled = false
     }
 
     private fun installTimelineHooks() {

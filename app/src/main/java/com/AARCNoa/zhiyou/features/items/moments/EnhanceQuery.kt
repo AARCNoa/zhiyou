@@ -6,6 +6,7 @@ import android.content.Context
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -95,8 +96,18 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
 
     private const val FLUTTER_ACTIVITY = "com.tencent.mm.plugin.flutter.ui.MMFlutterViewActivity"
 
+    /** 8.0.80 联系人朋友圈常见入口（原生）。 */
+    private const val SNS_BROWSE_UI = "com.tencent.mm.plugin.sns.ui.SnsBrowseUI"
+
+    /** 8.0.80 部分账号/灰度仍是原生联系人朋友圈页。 */
+    private const val SNS_USER_UI = "com.tencent.mm.plugin.sns.ui.SnsUserUI"
+
     @Volatile
     private var currentProfileUser: String? = null
+
+    private var overlayButton: TextView? = null
+    private var overlayHost: Activity? = null
+    private var overlayWindowManager: WindowManager? = null
 
     override fun onEnable() {
         WeDatabaseListenerApi.addListener(this)
@@ -106,6 +117,7 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
 
     override fun onDisable() {
         WeDatabaseListenerApi.removeListener(this)
+        overlayHost?.let { detachOverlay(it) }
         currentProfileUser = null
     }
 
@@ -152,25 +164,36 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
     // ==================== 原生悬浮入口 ====================
 
     /**
-     * 联系人朋友圈主页在 8.0.80 已经是 Flutter（MMFlutterViewActivity），
-     * 原生 ListView 适配器 hook 不到。这里在 Activity 的 decorView 上放一个
-     * 「历史」悬浮按钮，点开由模块自己渲染被拦截/私密的历史动态。
+     * 8.0.80 联系人朋友圈可能是 Flutter（MMFlutterViewActivity），
+     * 也可能是原生 SnsBrowseUI / SnsUserUI；原生 ListView 适配器 hook 不到。
+     * 这里在 Activity window 上放一个「历史」悬浮按钮，
+     * 点开由模块自己渲染被拦截/私密的历史动态。
      */
     private fun installOverlayHook() {
-        val clazz = FLUTTER_ACTIVITY.toClassOrNull() ?: run {
-            WeLogger.w(TAG, "MMFlutterViewActivity not found, overlay skipped")
+        hookOverlayActivity(FLUTTER_ACTIVITY)
+        hookOverlayActivity(SNS_BROWSE_UI)
+        hookOverlayActivity(SNS_USER_UI)
+    }
+
+    /** 联系人朋友圈可能是 Flutter，也可能是原生 SnsUserUI，两个入口都挂。 */
+    private fun hookOverlayActivity(className: String) {
+        val clazz = className.toClassOrNull() ?: run {
+            WeLogger.w(TAG, "$className not found, overlay skipped")
             return
         }
         runCatching {
             clazz.reflekt().firstMethod { name = "onResume" }.hookAfter {
                 val activity = thisObject as? Activity ?: return@hookAfter
-                attachOverlay(activity)
+                // Flutter/原生页的 window token 在 onResume 时可能还没就绪，延后一点再挂。
+                activity.window?.decorView?.postDelayed({
+                    runCatching { attachOverlay(activity) }
+                }, 300)
             }
             clazz.reflekt().firstMethod { name = "onPause" }.hookBefore {
                 val activity = thisObject as? Activity ?: return@hookBefore
                 detachOverlay(activity)
             }
-        }.onFailure { WeLogger.w(TAG, "overlay hook failed", it) }
+        }.onFailure { WeLogger.w(TAG, "overlay hook failed for $className", it) }
     }
 
     /** 朋友圈主时间线：在「发布动态」按钮左侧放「万年历」入口，并按需启动全量缓存。 */
@@ -325,9 +348,11 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
         extractProfileUser(activity)?.let { currentProfileUser = it }
         WeLogger.d(
             TAG,
-            "flutter page: user=$currentProfileUser, extras=${activity.intent?.extras}",
+            "overlay page: ${activity.javaClass.name} user=$currentProfileUser " +
+                "extras=${activity.intent?.extras}",
         )
-        if (root.findViewWithTag<View>(OVERLAY_TAG) != null) return
+        if (overlayHost === activity && overlayButton != null) return
+        detachOverlay(overlayHost ?: activity)
 
         val density = activity.resources.displayMetrics.density
         val button = TextView(activity).apply {
@@ -349,15 +374,50 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
             elevation = 6 * density
             setOnClickListener { showHistoryDialog(activity) }
         }
-        val lp = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.END or Gravity.BOTTOM,
-        ).apply {
-            rightMargin = (16 * density).toInt()
-            bottomMargin = (180 * density).toInt()
+
+        // Flutter 页面的 FlutterView 是 SurfaceView，直接挂 decorView 会被它盖住；
+        // 用 TYPE_APPLICATION_PANEL 挂到 Activity window 上，才能显示在最上层。
+        var attached = false
+        val wm = activity.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            runCatching {
+                val token = root.windowToken ?: activity.window?.attributes?.token
+                val winLp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.END or Gravity.BOTTOM
+                    x = (16 * density).toInt()
+                    y = (180 * density).toInt()
+                    this.token = token
+                    windowAnimations = 0
+                }
+                wm.addView(button, winLp)
+                overlayWindowManager = wm
+                attached = true
+            }.onFailure { WeLogger.w(TAG, "overlay window attach failed, fallback decor", it) }
         }
-        runCatching { root.addView(button, lp) }
+        if (!attached) {
+            val lp = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.BOTTOM,
+            ).apply {
+                rightMargin = (16 * density).toInt()
+                bottomMargin = (180 * density).toInt()
+            }
+            val added = runCatching { root.addView(button, lp) }.isSuccess
+            if (!added) {
+                WeLogger.w(TAG, "overlay decor attach failed")
+                return
+            }
+        }
+        overlayButton = button
+        overlayHost = activity
     }
 
     private fun extractProfileUser(activity: Activity): String? {
@@ -401,8 +461,18 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
     }
 
     private fun detachOverlay(activity: Activity) {
-        val root = activity.window?.decorView as? ViewGroup ?: return
-        root.findViewWithTag<View>(OVERLAY_TAG)?.let { runCatching { root.removeView(it) } }
+        // 清理旧版本直接挂 decorView 的残留
+        activity.window?.decorView?.findViewWithTag<View>(OVERLAY_TAG)?.let { view ->
+            (view.parent as? ViewGroup)?.let { parent -> runCatching { parent.removeView(view) } }
+        }
+        if (overlayHost !== activity) return
+        overlayButton?.let { button ->
+            (button.parent as? ViewGroup)?.let { parent -> runCatching { parent.removeView(button) } }
+            overlayWindowManager?.let { wm -> runCatching { wm.removeView(button) } }
+        }
+        overlayButton = null
+        overlayHost = null
+        overlayWindowManager = null
     }
 
     // ==================== 历史列表 ====================

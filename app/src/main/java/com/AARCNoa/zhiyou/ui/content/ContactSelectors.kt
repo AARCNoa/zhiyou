@@ -614,7 +614,7 @@ fun BaseContactSelector(
                                             selected = isSelected,
                                             onClick = { selectedLabelName = if (isSelected) null else label.labelName },
                                             label = {
-                                                Text("%1\$s (".format(label.labelName, labelCount))
+                                                Text("%1\$s (%2\$d)".format(label.labelName, labelCount))
                                             }
                                         )
                                     }
@@ -655,7 +655,7 @@ fun BaseContactSelector(
                                                     selectedGroupingId = if (isSelected) null else option.id
                                                 }
                                             },
-                                            label = { Text("%1\$s (".format(option.name, count)) },
+                                            label = { Text("%1\$s (%2\$d)".format(option.name, count)) },
                                         )
                                     }
                                 }
@@ -991,7 +991,7 @@ fun ContactsSelector(
         onSearchQueryChange = { searchQuery = it },
         filteredContacts = filteredContacts,
         allContacts = contacts,
-        confirmButtonText = "确定 (".format(selectedWxIds.size),
+        confirmButtonText = "确定 (%1\$d)".format(selectedWxIds.size),
         confirmButtonEnabled = true,
         onDismiss = onDismiss,
         onConfirm = { onConfirm(selectedWxIds) },

@@ -53,6 +53,7 @@ object WeContactHeaderApi : ApiFeature(), IResolveDex {
     }
 
     fun addProvider(provider: Provider) {
+        ensureStarted()
         providers.addIfAbsent(provider)
     }
 

@@ -1,6 +1,7 @@
 package com.AARCNoa.zhiyou.preferences
 
 import android.content.Context
+import android.util.Base64
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import com.tencent.mm.ui.LauncherUI
@@ -14,13 +15,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.float
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.int
@@ -56,6 +60,11 @@ internal fun exportConfig(context: Context) {
                 val exportJson = run {
                     val map = WePrefs.default.getAll()
                     val jsonObject = buildJsonObject {
+                        // JSON 数字不带类型：Int 范围内的 Long（时间戳、计数）恢复时会被写成 Int，
+                        // 之后 getLong 读回默认值。这里把每个 key 的类型单独存一份，恢复时按标签还原。
+                        put(TYPE_KEY, buildJsonObject {
+                            for ((key, value) in map) put(key, kindOf(value))
+                        })
                         for ((key, value) in map) {
                             when (value) {
                                 is Boolean -> put(key, value)
@@ -69,7 +78,12 @@ internal fun exportConfig(context: Context) {
                                     (value as Set<String>).forEach { add(it) }
                                 })
 
+                                is ByteArray -> put(key, Base64.encodeToString(value, Base64.NO_WRAP))
+
                                 null -> put(key, JsonNull)
+
+                                // 旧实现这里没有 else：字节数组与序列化对象静默丢失，恢复后变成默认值。
+                                else -> WeLogger.w("WePrefs", "backup skips unsupported value: $key")
                             }
                         }
                         // 数据文件不属于 WePrefs：聊天分组存在 moduleData/conversation_groups.json，
@@ -115,7 +129,9 @@ internal fun importConfig(context: Context) {
                         fis.reader().readText()
                     } ?: return@launch
                     val jsonObject = DefaultJson.parseToJsonElement(jsonString).jsonObject
+                    val types = jsonObject[TYPE_KEY] as? JsonObject
                     for ((key, element) in jsonObject) {
+                        if (key == TYPE_KEY) continue
                         // 数据文件还原：__file__<name> 是导出时打包的 moduleData 下文件。
                         // 只接受安全的文件名（防路径穿越），且必须是 .json。
                         if (key.startsWith("__file__") && element is JsonPrimitive && element.isString) {
@@ -134,27 +150,7 @@ internal fun importConfig(context: Context) {
                             }
                             continue
                         }
-                        when (element) {
-                            is JsonNull -> WePrefs.default.remove(key)
-                            is JsonPrimitive -> when {
-                                element.isString -> WePrefs.default.putString(key, element.content)
-                                element.booleanOrNull != null && (element.content == "true" || element.content == "false") ->
-                                    WePrefs.putBool(key, element.boolean)
-
-                                element.longOrNull != null && element.intOrNull == null ->
-                                    WePrefs.putLong(key, element.long)
-
-                                element.intOrNull != null -> WePrefs.putInt(key, element.int)
-                                element.floatOrNull != null -> WePrefs.putFloat(key, element.float)
-                            }
-
-                            is JsonArray -> WePrefs.default.putStringSet(
-                                key,
-                                element.mapTo(HashSet()) { it.jsonPrimitive.content }
-                            )
-
-                            else -> Unit
-                        }
+                        restorePref(key, element, types?.get(key)?.jsonPrimitive?.contentOrNull)
                     }
                 }.onFailure {
                     showToastSuspend("导入失败!")
@@ -164,5 +160,68 @@ internal fun importConfig(context: Context) {
             }
         }
         importLauncher.launch(arrayOf("application/json"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+//  类型标签：JSON 数字不携带类型，恢复时必须靠标签还原
+// ---------------------------------------------------------------------------
+
+private const val TYPE_KEY = "__types__"
+private const val KIND_BOOL = "bool"
+private const val KIND_INT = "int"
+private const val KIND_LONG = "long"
+private const val KIND_FLOAT = "float"
+private const val KIND_STRING = "string"
+private const val KIND_SET = "set"
+private const val KIND_BYTES = "bytes"
+
+private fun kindOf(value: Any?): String = when (value) {
+    is Boolean -> KIND_BOOL
+    is Int -> KIND_INT
+    is Long -> KIND_LONG
+    is Float, is Double -> KIND_FLOAT
+    is String -> KIND_STRING
+    is Set<*> -> KIND_SET
+    is ByteArray -> KIND_BYTES
+    else -> "other" // 备份时会被跳过（见 exportConfig 的 else 分支）
+}
+
+/**
+ * 按导出时的类型标签还原一个偏好。
+ *
+ * 有标签时严格按标签写：Int 范围内的 Long 不会再被猜成 Int。
+ * 没有标签（旧备份）时退回原来的「按 JSON 字面量猜类型」规则。
+ */
+private fun restorePref(key: String, element: JsonElement, kind: String?) {
+    if (element is JsonNull) {
+        WePrefs.default.remove(key)
+        return
+    }
+    if (element is JsonArray) {
+        WePrefs.default.putStringSet(key, element.mapTo(HashSet()) { it.jsonPrimitive.content })
+        return
+    }
+    val primitive = element as? JsonPrimitive ?: return
+
+    when (kind) {
+        KIND_BOOL -> WePrefs.putBool(key, primitive.content == "true")
+        KIND_INT -> primitive.intOrNull?.let { WePrefs.putInt(key, it) }
+        KIND_LONG -> primitive.longOrNull?.let { WePrefs.putLong(key, it) }
+        KIND_FLOAT -> primitive.floatOrNull?.let { WePrefs.putFloat(key, it) }
+        KIND_STRING -> WePrefs.default.putString(key, primitive.content)
+        KIND_BYTES -> runCatching { Base64.decode(primitive.content, Base64.NO_WRAP) }
+            .onSuccess { WePrefs.default.putBytes(key, it) }
+            .onFailure { WeLogger.e("WePrefs", "failed to restore bytes for $key", it) }
+
+        else -> when {
+            primitive.isString -> WePrefs.default.putString(key, primitive.content)
+            primitive.booleanOrNull != null && (primitive.content == "true" || primitive.content == "false") ->
+                WePrefs.putBool(key, primitive.boolean)
+
+            primitive.longOrNull != null && primitive.intOrNull == null -> WePrefs.putLong(key, primitive.long)
+            primitive.intOrNull != null -> WePrefs.putInt(key, primitive.int)
+            primitive.floatOrNull != null -> WePrefs.putFloat(key, primitive.float)
+        }
     }
 }

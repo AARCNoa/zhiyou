@@ -2894,11 +2894,9 @@
     <string name="shortvideos_unknown_media_type">未知的媒体类型</string>
     <string name="shortvideos_image_download_started">开始下载第 %1$d 张图片</string>
     <string name="shortvideos_image_download_reported_success">第 %1$d 张图片下载成功</string>
-    <string name="shortvideos_image_downloaded_to">已将图片下载到 /sdcard/Download/zhiyou/%1$s</string>
     <string name="shortvideos_downloading_video">正在下载视频…</string>
     <string name="shortvideos_decrypting_video">正在解密视频…</string>
     <string name="shortvideos_video_download_failed">视频下载失败</string>
-    <string name="shortvideos_video_downloaded_to">已将视频下载到 /sdcard/Download/zhiyou/%1$s</string>
     <string name="shortvideos_video_download_started">开始下载视频</string>
     <!-- Task 5 group 2: themes and home side panel -->
     <string name="action_back">返回</string>

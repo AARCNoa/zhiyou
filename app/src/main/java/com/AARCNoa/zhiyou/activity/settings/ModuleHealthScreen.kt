@@ -549,7 +549,19 @@ private data class HealthItem(
 )
 
 /** 一个检测/修复步骤：产出一批 [HealthItem]。 */
-private class HealthStep(val title: String, val run: () -> List<HealthItem>)
+private class HealthStep(
+    val title: String,
+    /**
+     * 结果是否与「本次修复」无关。
+     *
+     * 「一键修复」是「体检 → 修复 → 再体检 → 前后对比」：修复动作只有重建 DexKit 锚点、
+     * 重启异常功能、刷新会话列表三种，改不动网络探针 / 系统环境 / 类是否存在 / 装了哪些模块。
+     * 这些步骤复检时直接复用体检前的结果 —— 网络探针一次就是 4×3s + 2 次 HTTP，
+     * 跑两遍既慢，又可能因为「第二次恰好抖了」把结论读成「新异常」。
+     */
+    val stable: Boolean = false,
+    val run: () -> List<HealthItem>,
+)
 
 /** 报告上限：避免出现「一万字」粘贴不完的情况。 */
 private const val MAX_REPORT_CHARS = 3000
@@ -615,12 +627,14 @@ private fun moduleHealthSteps(context: Context): List<HealthStep> = listOf(
     HealthStep("功能清单与分类启用概况") { featureOverview() },
     // 用户要的「真实质检」：不看开关开没开，看开了之后到底有没有生效
     HealthStep("功能回执") { featureReceiptSection() },
-    HealthStep("关键类锚点") { anchors() },
+    HealthStep("关键类锚点", stable = true) { anchors() },
     HealthStep("DexKit 锚点") { dexAnchorSection() },
     HealthStep("功能活体") { liveSection() },
-    HealthStep("网络与 CDN") { networkSection(context) },
-    HealthStep("模块冲突") { conflictSection(context) },
-    HealthStep("运行环境") { environmentSection(context) },
+    // 网络探针一次 4 个 socket（3s 超时）+ 2 次 HTTP，修复前后各跑一遍纯属浪费：
+    // 修复动作不碰网络与 CDN，结论不会因为这三种修复改变。
+    HealthStep("网络与 CDN", stable = true) { networkSection(context) },
+    HealthStep("模块冲突", stable = true) { conflictSection(context) },
+    HealthStep("运行环境", stable = true) { environmentSection(context) },
     HealthStep("存储与缓存") { storageSection(context) },
     HealthStep("隐藏联系人") { hiddenContactsSection() },
     HealthStep("退出原因与主线程卡顿") { lastExitItems(context) },
@@ -738,7 +752,7 @@ private fun featureOverview(): List<HealthItem> {
  */
 private fun anchorImpactSection(): List<HealthItem> {
     val section = "失效功能汇总"
-    val all = ModuleDiagnostics.anchors()
+    val all = fullAnchorScan()
     if (all.isEmpty()) {
         return listOf(
             HealthItem(
@@ -902,6 +916,18 @@ private fun anchorItem(name: String, className: String, features: List<String>):
 }
 
 /**
+ * 自检页的锚点数据：明确按全量处理。
+ *
+ * 惰性启动下，未开启的功能默认不读 dex 缓存；这里先实例化全部（只在用户主动打开自检时发生），
+ * 再补读缓存。只读盘、不扫描，不会把「没加载」误报成「失效」。
+ */
+private fun fullAnchorScan(): List<ModuleDiagnostics.Anchor> {
+    WeLogger.d("ModuleHealth", "anchor scan for ${FeaturesProvider.ALL_HOOK_ITEMS.size} features")
+    runCatching { FeaturesLoader.ensureAllPrepared() }
+    return ModuleDiagnostics.anchors()
+}
+
+/**
  * DexKit 锚点健康：每个功能用了哪些锚点、解析成功几个。
  *
  * 这是「微信更新后哪些功能要重新适配」的直接清单——功能已开启但锚点未解析，
@@ -911,7 +937,7 @@ private fun anchorItem(name: String, className: String, features: List<String>):
  */
 private fun dexAnchorSection(): List<HealthItem> {
     val section = "DexKit 锚点"
-    val anchors = ModuleDiagnostics.anchors()
+    val anchors = fullAnchorScan()
     if (anchors.isEmpty()) {
         return listOf(
             HealthItem(
@@ -1275,12 +1301,18 @@ private fun hiddenContactsSection(): List<HealthItem> {
 private fun moduleRepairSteps(context: Context): List<HealthStep> {
     val before = mutableListOf<HealthItem>()
     val afterFix = mutableListOf<HealthItem>()
+    /** 与修复无关的步骤（[HealthStep.stable]）体检前跑出来的结果：复检直接复用。 */
+    val stableResults = mutableMapOf<String, List<HealthItem>>()
 
     val checklist = listOf(
     // ① 真正的「重建引导链路」：对解析不到锚点的功能重新跑一遍 DexKit，
     //    把结果写回缓存，并重装 hook（delete+enable，因为旧 descriptor 已经挂在方法上了）。
     //    之前这里只做 disable/enable，重启不会让 DexKit 重新解析，对锚点漂移完全无效。
     HealthStep("重建 DexKit 锚点") {
+        // 惰性启动下，未开启功能可能还没读过缓存；这里明确按全量处理：
+        // 先实例化全部，再补读缓存，最后只重建真正解析不到的功能。
+        WeLogger.d("ModuleHealth", "rebuild anchors for ${FeaturesProvider.ALL_HOOK_ITEMS.size} features")
+        runCatching { FeaturesLoader.ensureAllPrepared() }
         val candidates = FeaturesProvider.ALL_HOOK_ITEMS
             .filterIsInstance<IResolveDex>()
             .filter { item ->
@@ -1392,8 +1424,12 @@ private fun moduleRepairSteps(context: Context): List<HealthStep> {
     return listOf(
         HealthStep("修复前体检") {
             before.clear()
-            before += moduleHealthSteps(context)
-                .flatMap { step -> runCatching { step.run() }.getOrDefault(emptyList()) }
+            before += moduleHealthSteps(context).flatMap { step ->
+                val items = runCatching { step.run() }.getOrDefault(emptyList())
+                // 与修复无关的步骤顺手留一份：复检不再跑（见下方「修复后复检」）。
+                if (step.stable) stableResults[step.title] = items
+                items
+            }
             val bad = before.count { !it.ok && !it.inactive }
             listOf(
                 HealthItem(
@@ -1408,8 +1444,16 @@ private fun moduleRepairSteps(context: Context): List<HealthStep> {
     ) + checklist + listOf(
         HealthStep("修复后复检") {
             afterFix.clear()
-            afterFix += moduleHealthSteps(context)
-                .flatMap { step -> runCatching { step.run() }.getOrDefault(emptyList()) }
+            afterFix += moduleHealthSteps(context).flatMap { step ->
+                // 与修复无关的步骤复用体检前结果（没有再跑一次网络探针/环境探测）：
+                // 前后对比里它们既不会变成「已解决」也不会变成「新异常」。
+                val items = if (step.stable) {
+                    stableResults[step.title] ?: runCatching { step.run() }.getOrDefault(emptyList())
+                } else {
+                    runCatching { step.run() }.getOrDefault(emptyList())
+                }
+                items
+            }
             val bad = afterFix.count { !it.ok && !it.inactive }
             listOf(
                 HealthItem(

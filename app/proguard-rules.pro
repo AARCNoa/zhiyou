@@ -20,6 +20,14 @@
 -keep class org.luckypray.dexkit.DexKitBridge { *; }
 -keep class me.yun.silk.** { *; }
 
+# ─── 宿主类名反射（RecyclerViewGuard）────────────────────────────
+# 这些类按【字符串名】在宿主的 ClassLoader 里查找。R8 会把程序内的
+# androidx.recyclerview 改名并把字符串一起改写（LayoutManager -> RecyclerView$b），
+# 宿主加载器里没有这个混淆名，防护就装不上。保留原名。
+-keep class androidx.recyclerview.widget.RecyclerView { *; }
+-keep class androidx.recyclerview.widget.RecyclerView$LayoutManager { *; }
+-keep class androidx.recyclerview.widget.RecyclerView$ViewHolder { *; }
+
 # ─── Kotlin ─────────────────────────────────────────────────────
 -keep class kotlin.Metadata { *; }
 -keep class kotlin.coroutines.Continuation { *; }

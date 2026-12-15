@@ -41,8 +41,11 @@ object NativeAntiDetection : SwitchFeature() {
     private val legacyFlagNames = KnownPaths.LEGACY_FLAG_NAMES
 
     /**
-     * 该标记让 native_init 在下次启动时尽早安装；本次运行内的立即生效走 [nativeEnable]。
-     * 路径必须与 native_hook.rs 的 flag_file_path() 完全一致。
+     * 兼容旧版本的磁盘标记；native_init 现在无条件安装钩子，标记只表示“曾启用”。
+     *
+     * 内容必须保持为空：模块 token 通过 [nativeEnable] 的 JNI 参数传入，不再把
+     * 包名/APK/data 路径明文写进 WeChat 自己的缓存目录。路径与 native_hook.rs
+     * 的 flag_file_path() 保持一致（先 files/wxastore，再兼容 cache/wxastore）。
      */
     private val flagFile by lazy {
         KnownPaths.moduleData / FLAG_NAME
@@ -103,8 +106,9 @@ object NativeAntiDetection : SwitchFeature() {
     /** 写标记 + 立即安装。统一开关与启动同步都走这里，避免两条路径行为不一致。 */
     private fun bootstrap() {
         val payload = collectModuleTokens().joinToString("\n")
-        // 给下次启动准备的持久化请求。
-        runCatching { flagFile.writeText(payload) }
+        // 只留下“已启用”的空标记；模块 token 通过 JNI 传给 native，
+        // 不再把包名/APK/data 路径明文写进 WeChat 自己的缓存目录。
+        runCatching { flagFile.writeText("") }
             .onFailure { WeLogger.e(TAG, "failed to write anti-detection flag", it) }
         // 首次安装/升级的那次启动，native_init（早于 Java）读不到 flag，
         // 这里直接调 JNI 当次安装，做到装完即生效。

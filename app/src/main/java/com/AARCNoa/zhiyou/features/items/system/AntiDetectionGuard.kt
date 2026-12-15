@@ -74,14 +74,6 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
         }
     }
 
-    private val methodInfoO by dexMethod {
-        matcher {
-            declaredClass { className = INFO_CLASS }
-            name = "o"
-            paramCount = 2
-        }
-    }
-
     /** `plugin/normsg/e.I3(int)`：softtype 拼接函数，用两个独有的标签串定位。 */
     private val methodSofttype by dexMethod {
         matcher {
@@ -96,7 +88,6 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
     private var qMethod: Method? = null
     private var aMethod: Method? = null
     private var pMethod: Method? = null
-    private var oMethod: Method? = null
 
     /** 已完成字节通道 hook 的签名（name/paramCount）；onEnable 与 onAnchorsResolved 都会调用，需幂等。 */
     private val byteHookedKeys = linkedSetOf<String>()
@@ -113,33 +104,33 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
     /** softtype 锚点解析完成后只挂一次；[AlwaysOnFeature.onAnchorsResolved] 会来补挂。 */
     private var softtypeHooked = false
 
+    /** 真实 softtype 输出结构异常只告警一次，避免每次上报刷日志。 */
+    private var softtypeWarned = false
+
     override fun onEnable() {
         val infoClass = resolveInfoClass()
 
         qMethod = resolveInfoMethod(infoClass, "q", InfoPolicy.RETURNS.getValue("q"))
         aMethod = resolveInfoMethod(infoClass, "a", InfoPolicy.RETURNS.getValue("a"))
         pMethod = resolveInfoMethod(infoClass, "p", InfoPolicy.RETURNS.getValue("p"))
-        oMethod = resolveInfoMethod(infoClass, "o", InfoPolicy.RETURNS.getValue("o"))
 
         installByteChannelHooks(infoClass)
         installSofttypeHook()
         installDebuggerHook()
 
-        // 统一开关同时拉起已并入的旧功能：
+        // 统一开关只拉起“模块检测”本身：
         // - NativeAntiDetection：libc 外围钩子 + GetWCProbeAPI vtable 替换
-        // - SpoofEnvironment：adb/开发者选项/VPN/mock_location
         // - PreventXposedDetection：Tinker 的 j3 检测
+        // 环境/支付伪装（SpoofEnvironment）已拆成独立开关，默认不随统一入口启动。
         runCatching { NativeAntiDetection.enable() }
             .onFailure { WeLogger.w(TAG, "NativeAntiDetection enable failed", it) }
-        runCatching { SpoofEnvironment.enable() }
-            .onFailure { WeLogger.w(TAG, "SpoofEnvironment enable failed", it) }
         runCatching { PreventXposedDetection.enable() }
             .onFailure { WeLogger.w(TAG, "PreventXposedDetection enable failed", it) }
 
-        WeLogger.i(
+        WeLogger.d(
             TAG,
             "unified layers: native=${NativeAntiDetection.isActive} " +
-                "spoof=${SpoofEnvironment.isActive} xposed=${PreventXposedDetection.isActive}",
+                "xposed=${PreventXposedDetection.isActive}",
         )
 
         verify()
@@ -147,18 +138,17 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
 
     override fun onDisable() {
         runCatching { PreventXposedDetection.disable() }
-        runCatching { SpoofEnvironment.disable() }
         runCatching { NativeAntiDetection.disable() }
         qMethod = null
         aMethod = null
         pMethod = null
-        oMethod = null
         byteHookedKeys.clear()
         byteMethodMisses.clear()
         bytePassthroughLogged = false
         lastVerify = null
         verifyFailed = false
         softtypeHooked = false
+        softtypeWarned = false
     }
 
     override fun runtimeIssue(): String? {
@@ -168,7 +158,6 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
             if (qMethod == null) add("Info.q")
             if (aMethod == null) add("Info.a")
             if (pMethod == null) add("Info.p")
-            if (oMethod == null) add("Info.o")
             if (methodSofttype.isPlaceholder) add("e.I3")
             if (byteMethodMisses.isNotEmpty()) add("byte:${byteMethodMisses.joinToString("|")}")
         }
@@ -194,14 +183,12 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
                 "q" -> methodInfoQ.method
                 "a" -> methodInfoA.method
                 "p" -> methodInfoP.method
-                "o" -> methodInfoO.method
                 else -> null
             }
         }.getOrNull()
 
         val method = fromDex ?: runCatching {
-            val params = if (name == "o") arrayOf<Class<*>>(String::class.java, Boolean::class.javaPrimitiveType!!) else emptyArray()
-            clazz?.getDeclaredMethod(name, *params)
+            clazz?.getDeclaredMethod(name)
         }.getOrNull()
 
         if (method == null) {
@@ -210,16 +197,18 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
         }
 
         method.hookBefore { result = value }
-        WeLogger.i(TAG, "hooked Info.$name -> $value (${method.declaringClass.name})")
+        WeLogger.d(TAG, "hooked Info.$name -> $value (${method.declaringClass.name})")
         return method
     }
 
     /**
-     * 字节通道：只拦检测/特殊场景出口，不再无差别改写全部 13 个方法。
+     * 字节通道：当前全部放行，等 0x1F 的实际返回长度确认后再决定是否加窄 hook。
      *
-     * 依据 `WCProbe$Info` 反编译：
-     * - `f(III[B)` 的 subtype=0x1F 分支才会被 `Ec()` 在账号未就绪/特殊场景使用；
-     * - `e(I)` 固定走 subtype=0，`l/m` 是 APK 摘要/比对，均放行以保持业务与一致性。
+     * 依据 `WCProbe$Info` smali：
+     * - `f(III[B)` 只是 `return c$p.aa(...)`，没有“正常返回空”的分支；
+     * - `e(I)` 固定走 subtype=0，`l/m` 是 APK 摘要/比对；
+     * - `g/h/i/j/k/c/d/dispatchEncryptJNIFuncCall/n` 涉及业务/加密/上报结构，
+     *   统一返回空字节会制造“长度 0、字段缺失”的新特征。
      *
      * 只 hook Java 包装，不碰 `c$p` 的 native —— 换版本只需要方法名/参数个数。
      */
@@ -247,12 +236,12 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
             byteMethodMisses -= key
 
             val filter = if (filterIndex != null) " [arg$filterIndex=$filterValue]" else ""
-            WeLogger.i(TAG, "hooked Info.${spec.name}(${spec.paramCount})$filter -> byte[0]")
+            WeLogger.d(TAG, "hooked Info.${spec.name}(${spec.paramCount})$filter -> byte[0]")
         }
 
         if (!bytePassthroughLogged) {
             bytePassthroughLogged = true
-            WeLogger.i(
+            WeLogger.d(
                 TAG,
                 "passthrough Info.${ByteChannelPolicy.PASSTHROUGH.joinToString("/")}（保持真实返回值）",
             )
@@ -291,6 +280,14 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
         methodSofttype.hookAfter {
             val xml = result as? String ?: return@hookAfter
             val cleaned = SofttypePolicy.sanitize(xml)
+            if (!SofttypePolicy.isNormal(cleaned) && !softtypeWarned) {
+                softtypeWarned = true
+                WeLogger.w(
+                    TAG,
+                    "softtype 输出结构异常（标签缺失或非整数），仍按清洗结果返回：" +
+                        cleaned.take(240),
+                )
+            }
             if (cleaned != xml) result = cleaned
         }
         softtypeHooked = true
@@ -304,22 +301,20 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
         // 早启动时 Info 类或个别方法可能还没解析出来，这里按反射重试一次（已挂的会跳过）。
         installByteChannelHooks(resolveInfoClass())
         installSofttypeHook()
-        // 早启动时这三个子层还在 DexKit 门槛后面（enable 被拒），解析完成后补拉一次。
-        // NativeAntiDetection 已激活时 enable() 是 no-op。
+        // 早启动时这两个子层还在 DexKit 门槛后面（enable 被拒），解析完成后补拉一次。
+        // NativeAntiDetection 已激活时 enable() 是 no-op；SpoofEnvironment 已改为独立开关。
         runCatching { NativeAntiDetection.enable() }
             .onFailure { WeLogger.w(TAG, "NativeAntiDetection refresh failed", it) }
-        runCatching { SpoofEnvironment.enable() }
-            .onFailure { WeLogger.w(TAG, "SpoofEnvironment refresh failed", it) }
         runCatching { PreventXposedDetection.enable() }
             .onFailure { WeLogger.w(TAG, "PreventXposedDetection refresh failed", it) }
-        WeLogger.i(TAG, "anchors resolved, layers refreshed")
+        WeLogger.d(TAG, "anchors resolved, layers refreshed")
         verify()
     }
 
     private fun installDebuggerHook() {
         runCatching {
             Debug::class.java.getDeclaredMethod("isDebuggerConnected").hookBefore { result = false }
-            WeLogger.i(TAG, "hooked Debug.isDebuggerConnected -> false")
+            WeLogger.d(TAG, "hooked Debug.isDebuggerConnected -> false")
         }.onFailure { WeLogger.w(TAG, "Debug.isDebuggerConnected hook 失败", it) }
     }
 
@@ -329,16 +324,20 @@ object AntiDetectionGuard : SwitchFeature(), IResolveDex, AlwaysOnFeature {
      * 安装后自检。
      *
      * 只调用 `Info.q()`（最多几次 faccessat / 属性读取，代价低）；
-     * `a`/`o` 会扫 /proc，`p` 会读 mounts —— 都不在自检里调用，避免启用瞬间卡顿。
+     * `a` 会扫 /proc，`p` 会读 mounts —— 都不在自检里调用，避免启用瞬间卡顿。
      */
     private fun verify() {
         val q = runCatching { qMethod?.invoke(null) as? Boolean }.getOrNull()
+        // 纯函数自检：确认 softtype 五个 int 标签的输出仍是十进制整数。
+        // 这里不依赖真实上报，能在启动阶段就抓住“把 0 写成 false”这类回归。
+        val softtypeOk = SofttypePolicy.selfTest()
 
-        lastVerify = "q=$q a=${aMethod != null} p=${pMethod != null} o=${oMethod != null} " +
+        lastVerify = "q=$q a=${aMethod != null} p=${pMethod != null} " +
             "i3=${if (methodSofttype.isPlaceholder) "missing" else "resolved"} " +
+            "softtype=${if (softtypeOk) "ok" else "bad"} " +
             "bytes=${byteHookedKeys.size}/${ByteChannelPolicy.HOOKS.size}"
 
-        verifyFailed = q == true
+        verifyFailed = q == true || !softtypeOk
         if (verifyFailed) {
             WeLogger.w(TAG, "防检测自检未通过：$lastVerify")
         } else {

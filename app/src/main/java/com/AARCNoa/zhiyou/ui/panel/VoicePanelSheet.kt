@@ -186,6 +186,9 @@ private data class ProviderRootSnapshot(
     val state: PanelUiState<VoiceProviderPage>,
 )
 
+/** 试听前要算好的音频元信息（都走 IO，不占主线程）。 */
+private data class PreviewMeta(val sizeBytes: Long, val mime: String)
+
 @Composable
 private fun VoicePanelContent(
     actions: VoicePanelActions,
@@ -206,6 +209,8 @@ private fun VoicePanelContent(
     var activePreview by remember { mutableStateOf<VoicePreview?>(null) }
     var previewJob by remember { mutableStateOf<Job?>(null) }
     var previewRequest by remember { mutableIntStateOf(0) }
+    /** 正在 `prepareAsync` 的准备中 ID：就绪回调靠它判断「这次试听还算数吗」。 */
+    var pendingPreviewId by remember { mutableStateOf<String?>(null) }
     var localPacks by remember { mutableStateOf<List<VoicePack>>(emptyList()) }
     var localState by remember { mutableStateOf<PanelUiState<Unit>>(PanelUiState.Loading) }
     var selectedLocalId by remember {
@@ -460,6 +465,7 @@ private fun VoicePanelContent(
 
     fun stopPreview() {
         runCatching { player.stop(); player.reset() }
+        pendingPreviewId = null
         playingId = null
         activePreviewId = null
         previewTitle = null
@@ -521,31 +527,63 @@ private fun VoicePanelContent(
                 result.getOrNull()?.let(actions.releasePreview)
                 return@launch
             }
-            progressMessage = null
             result.onSuccess { preview ->
+                // 音频元信息要读盘 + `MediaMetadataRetriever` 解码，放到 IO：
+                // 慢存储上这两步各要几毫秒到几十毫秒，原来都压在微信主线程上。
+                val meta = withContext(Dispatchers.IO) {
+                    PreviewMeta(
+                        sizeBytes = runCatching { preview.path.asPath.fileSize() }.getOrDefault(0L),
+                        mime = resolveAudioMime(preview.path),
+                    )
+                }
+                if (request != previewRequest) {
+                    actions.releasePreview(preview)
+                    return@launch
+                }
+                progressMessage = null
+                // 先把「这一份预览」挂到 activePreview：准备过程中面板可能被关掉，
+                // `stopPreview()` → `releaseActivePreview()` 才拿得到它去删临时文件。
+                activePreview = preview
                 runCatching {
                     player.reset()
                     player.setDataSource(preview.path)
-                    player.prepare()
-                    player.start()
-                    activePreview = preview
-                    activePreviewId = id
-                    playingId = id
-                    previewTitle = title
-                    previewPlaying = true
-                    previewPositionMs = 0L
-                    previewDurationMs = player.duration.coerceAtLeast(0).toLong()
-                    if (sourceItem != null && previewDurationMs > 0L) {
-                        resolvedDurations = resolvedDurations + (voiceSelectionKey(sourceItem) to previewDurationMs)
+                    // `prepare()` 是同步阻塞（本地文件/慢卡上几十毫秒，网络路径更久），主线程不再等它：
+                    // 换 `prepareAsync()`，就绪后在主线程回调里一次性把播放状态摆好。
+                    player.setOnPreparedListener { prepared ->
+                        // 期间被停掉 / 换了别的语音：这次准备作废，不要把手已经放下的播放又拉起来。
+                        if (request != previewRequest || pendingPreviewId != id) {
+                            return@setOnPreparedListener
+                        }
+                        pendingPreviewId = null
+                        runCatching {
+                            prepared.start()
+                            activePreviewId = id
+                            playingId = id
+                            previewTitle = title
+                            previewPlaying = true
+                            previewPositionMs = 0L
+                            previewDurationMs = prepared.duration.coerceAtLeast(0).toLong()
+                            if (sourceItem != null && previewDurationMs > 0L) {
+                                resolvedDurations = resolvedDurations + (voiceSelectionKey(sourceItem) to previewDurationMs)
+                            }
+                            previewSizeBytes = meta.sizeBytes
+                            previewMime = meta.mime
+                            prepared.setOnCompletionListener {
+                                previewPositionMs = previewDurationMs
+                                previewPlaying = false
+                                playingId = null
+                            }
+                        }.onFailure {
+                            activePreview = null
+                            actions.releasePreview(preview)
+                            operationMessage = it.message ?: "音频播放失败"
+                        }
                     }
-                    previewSizeBytes = runCatching { preview.path.asPath.fileSize() }.getOrDefault(0L)
-                    previewMime = resolveAudioMime(preview.path)
-                    player.setOnCompletionListener {
-                        previewPositionMs = previewDurationMs
-                        previewPlaying = false
-                        playingId = null
-                    }
+                    pendingPreviewId = id
+                    player.prepareAsync()
                 }.onFailure {
+                    pendingPreviewId = null
+                    activePreview = null
                     actions.releasePreview(preview)
                     operationMessage = it.message ?: "音频播放失败"
                 }
@@ -1611,7 +1649,11 @@ private fun VoicePanelContent(
             VoicePreviewOverlay(
                 title = title,
                 playing = previewPlaying,
-                positionMs = previewPositionMs,
+                // 传「读位置的函数」而不是位置本身：位置每 200ms 变一次（见上面的 ticker），
+                // 在这里直接读会让**整个 VoicePanelContent** 每 200ms 重组一次
+                // （rail / batchCandidates / panelActions / 内容树全重算）。
+                // 读取下沉到 VoicePreviewTransport 内部后，失效范围只剩那一块。
+                positionMs = { previewPositionMs },
                 durationMs = previewDurationMs,
                 sizeBytes = previewSizeBytes,
                 mime = previewMime,
@@ -2609,7 +2651,7 @@ private fun CloneManagerOverlay(
 private fun VoicePreviewOverlay(
     title: String,
     playing: Boolean,
-    positionMs: Long,
+    positionMs: () -> Long,
     durationMs: Long,
     sizeBytes: Long,
     mime: String,
@@ -2626,41 +2668,69 @@ private fun VoicePreviewOverlay(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
-        Slider(
-            value = positionMs.coerceIn(0L, durationMs.coerceAtLeast(0L)).toFloat(),
-            onValueChange = { onSeek(it.toLong()) },
-            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
-            modifier = Modifier.fillMaxWidth(),
+        VoicePreviewTransport(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            sizeBytes = sizeBytes,
+            mime = mime,
+            playing = playing,
+            onSeek = onSeek,
+            onToggle = onToggle,
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onToggle) {
-                Icon(
-                    if (playing) OutlinedIcons.Pause else OutlinedIcons.Play_arrow,
-                    if (playing) "暂停" else "继续",
-                )
-            }
-            Text(
-                "${formatDuration(positionMs)} / ${formatDuration(durationMs)}",
-                style = MaterialTheme.typography.bodyMedium,
+    }
+}
+
+/**
+ * 进度条 + 播放控制。**唯一读取 [positionMs] 的组合作用域。**
+ *
+ * 试听 ticker 每 200ms 写一次播放位置：读取放在这里，重组范围就只有这一小块；
+ * 若由调用方取值再传进来，失效会落在 `VoicePanelContent` 的整个函数体上。
+ */
+@Composable
+private fun VoicePreviewTransport(
+    positionMs: () -> Long,
+    durationMs: Long,
+    sizeBytes: Long,
+    mime: String,
+    playing: Boolean,
+    onSeek: (Long) -> Unit,
+    onToggle: () -> Unit,
+) {
+    val position = positionMs()
+    Slider(
+        value = position.coerceIn(0L, durationMs.coerceAtLeast(0L)).toFloat(),
+        onValueChange = { onSeek(it.toLong()) },
+        valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onToggle) {
+            Icon(
+                if (playing) OutlinedIcons.Pause else OutlinedIcons.Play_arrow,
+                if (playing) "暂停" else "继续",
             )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 12.dp),
-                horizontalAlignment = Alignment.End,
-            ) {
-                Text(formatFileSize(sizeBytes), style = MaterialTheme.typography.bodySmall)
-                Text(
-                    mime,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+        }
+        Text(
+            "${formatDuration(position)} / ${formatDuration(durationMs)}",
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 12.dp),
+            horizontalAlignment = Alignment.End,
+        ) {
+            Text(formatFileSize(sizeBytes), style = MaterialTheme.typography.bodySmall)
+            Text(
+                mime,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

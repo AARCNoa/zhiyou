@@ -102,6 +102,13 @@ public class Xp51HookWrapper {
 
         private final IHookBridge.IMemberHookCallback mCallback;
         private final long mHookId = sNextHookId.getAndIncrement();
+        /**
+         * extras 的键：每个回调固定一个，构造期就算好。
+         *
+         * 原来 before/after 里各拼一次 `TAG_PREFIX + mHookId`，而这两个方法在**每次被 hook 的
+         * 调用**里都要跑一遍 —— 等于每次调用多两次字符串拼接 + 两个临时 StringBuilder。
+         */
+        private final String mTag = TAG_PREFIX + mHookId;
         private boolean mAlive = true;
 
         public Xp51HookCallback(@NonNull IHookBridge.IMemberHookCallback c, int priority) {
@@ -114,10 +121,9 @@ public class Xp51HookWrapper {
             if (!mAlive) {
                 return;
             }
-            var tag = TAG_PREFIX + mHookId;
             var hcbParam = new Xp51HookParam();
             hcbParam.mParam = param;
-            param.setObjectExtra(tag, hcbParam);
+            param.setObjectExtra(mTag, hcbParam);
             mCallback.beforeHookedMember(hcbParam);
         }
 
@@ -126,14 +132,13 @@ public class Xp51HookWrapper {
             if (!mAlive) {
                 return;
             }
-            var tag = TAG_PREFIX + mHookId;
-            var hcbParam = (Xp51HookParam) param.getObjectExtra(tag);
+            var hcbParam = (Xp51HookParam) param.getObjectExtra(mTag);
             if (hcbParam == null) {
-                throw new AssertionError("hcbParam is null, tag: " + tag);
+                throw new AssertionError("hcbParam is null, tag: " + mTag);
             }
             mCallback.afterHookedMember(hcbParam);
             // for gc
-            param.setObjectExtra(tag, null);
+            param.setObjectExtra(mTag, null);
             hcbParam.mParam = null;
             hcbParam.mExtra = null;
         }

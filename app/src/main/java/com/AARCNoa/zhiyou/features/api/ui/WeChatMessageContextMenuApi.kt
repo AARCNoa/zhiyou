@@ -95,6 +95,7 @@ object WeChatMessageContextMenuApi : ApiFeature(), IResolveDex {
     var mergeEnabled: Boolean = false
 
     fun addProvider(provider: IMenuItemsProvider) {
+        ensureStarted()
         menuItems.register(provider, provider.getMenuItems())
     }
 

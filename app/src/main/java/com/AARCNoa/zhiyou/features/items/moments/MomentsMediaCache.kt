@@ -38,6 +38,12 @@ private val nativeImageThumbSlots = java.util.concurrent.Semaphore(2)
 private val nativeImageRequested: MutableSet<String> =
     java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+/** 直连 CDN 已失败的 URL，只记一次 400，避免旧动态刷屏。 */
+private val mediaHttpFailed: MutableSet<String> =
+    java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+private const val MAX_MEDIA_HTTP_FAILED = 10_000
+
 private val imageClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
         .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
@@ -84,11 +90,20 @@ internal fun mediaCacheFile(context: Context, url: String, isVideo: Boolean): Fi
     return File(mediaCacheDir(context), prefix + hashName(url) + suffix)
 }
 
+private val hexLower = "0123456789abcdef".toCharArray()
+
 private fun hashName(value: String): String {
     return runCatching {
         val digest = java.security.MessageDigest.getInstance("MD5")
             .digest(value.toByteArray(Charsets.UTF_8))
-        digest.joinToString("") { "%02x".format(it) }
+        // 原先每个字节跑一次 `"%02x".format`（32 次 Formatter 调用）；直接查表实测快 18x。
+        val out = CharArray(32)
+        for (i in digest.indices) {
+            val b = digest[i].toInt() and 0xFF
+            out[i * 2] = hexLower[b ushr 4]
+            out[i * 2 + 1] = hexLower[b and 0x0F]
+        }
+        String(out)
     }.getOrDefault(Integer.toHexString(value.hashCode()))
 }
 
@@ -145,10 +160,11 @@ private fun loadSnsBitmap(context: Context, url: String, persist: Boolean = true
 }
 
 private fun cacheSnsImageToDisk(context: Context, url: String): Boolean {
-    if (url.isBlank()) return false
+    if (url.isBlank() || url in mediaHttpFailed) return false
     val target = mediaCacheFile(context, url, false)
     if (target.exists() && target.length() > 0) return true
     for (candidate in httpVariants(url)) {
+        if (candidate in mediaHttpFailed) continue
         val bytes = fetchSnsBytes(candidate) ?: continue
         val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
         val valid = bitmap.width > 120 || bitmap.height > 120
@@ -166,9 +182,14 @@ private fun fetchSnsBytes(url: String): ByteArray? {
     return try {
         imageClient.newCall(mediaRequest(url)).execute().use { response ->
             if (!response.isSuccessful) {
-                if (BuildConfig.DEBUG) WeLogger.w(TAG, "media http ${response.code}: $url")
+                if (mediaHttpFailed.size >= MAX_MEDIA_HTTP_FAILED) mediaHttpFailed.clear()
+                val firstFailure = mediaHttpFailed.add(url)
+                if (firstFailure && BuildConfig.DEBUG && mediaHttpFailed.size <= 20) {
+                    WeLogger.w(TAG, "media http ${response.code}: $url")
+                }
                 return null
             }
+            mediaHttpFailed.remove(url)
             val bytes = response.body.bytes()
             if (bytes.isEmpty() || bytes.size > MAX_IMAGE_BYTES) {
                 if (BuildConfig.DEBUG) WeLogger.w(TAG, "media bad size ${bytes.size}: $url")
@@ -211,7 +232,10 @@ internal fun prefetchHistoryMedia(context: Context, entries: List<HistoryEntry>)
             ) {
                 continue
             }
-            videoCached += cacheMediaLocalFirst(context, media, cacheVideo = true).videos
+            videoCached += cacheMediaLocalFirst(
+                context, media, cacheVideo = true,
+                allowNativeDownload = true, allowDirectNetwork = false,
+            ).videos
         }
     }
 }
@@ -226,6 +250,8 @@ private fun cacheMediaLocalFirst(
     context: Context,
     media: HistoryMedia,
     cacheVideo: Boolean,
+    allowNativeDownload: Boolean = false,
+    allowDirectNetwork: Boolean = true,
 ): CachedMediaCount {
     if (media.isVideo || media.localVideoPath != null) {
         if (!cacheVideo) return CachedMediaCount(0, 0)
@@ -236,8 +262,12 @@ private fun cacheMediaLocalFirst(
         val local = media.localVideoPath?.let {
             File(it).takeIf { f -> f.exists() && f.length() > 0 }
         }
-        val copied = local != null && copyFile(local, target)
-        return CachedMediaCount(0, if (copied) 1 else 0)
+        if (local != null && copyFile(local, target)) return CachedMediaCount(0, 1)
+        if (allowNativeDownload && media.mediaObj != null) {
+            // 只发起微信原生下载，不阻塞扫描；下一次扫描再复制 sight_ 文件。
+            requestNativeVideoDownload(media, media.ownerUser.orEmpty())
+        }
+        return CachedMediaCount(0, 0)
     }
 
     var images = 0
@@ -246,17 +276,22 @@ private fun cacheMediaLocalFirst(
         val localOriginal = media.localPath?.let {
             File(it).takeIf { f -> f.exists() && f.length() > 0 }
         }
-        when {
-            localOriginal != null -> if (copyFile(localOriginal, originalTarget)) images++
-            media.url.isNotBlank() -> {
-                val urls = listOfNotNull(snsOriginalUrl(media.url), media.url).distinct()
-                if (urls.any { cacheSnsImageToDisk(context, it) }) {
-                    images++
-                } else {
-                    media.thumbUrl?.let { if (cacheSnsImageToDisk(context, it)) images++ }
-                }
-            }
+        val copied = when {
+            localOriginal != null -> copyFile(localOriginal, originalTarget)
+            else -> nativeSnsImageFile(media, thumb = false)?.let { copyFile(it, originalTarget) }
+                ?: false
         }
+        var stored = copied
+        if (!stored && allowNativeDownload && media.mediaObj != null) {
+            // 和查看原图一致：让微信 SnsImageDownloader 去拿最新地址，不在这里等。
+            requestNativeImageDownload(media, thumb = false)
+        }
+        if (!stored && allowDirectNetwork && media.url.isNotBlank()) {
+            // 本地/微信缓存都没有时才直连；已 400 的 URL 不再重复请求。
+            val urls = listOfNotNull(snsOriginalUrl(media.url), media.url).distinct()
+            stored = urls.any { cacheSnsImageToDisk(context, it) }
+        }
+        if (stored) images++
     }
     media.thumbUrl?.let { thumbUrl ->
         val thumbTarget = mediaCacheFile(context, thumbUrl, false)
@@ -264,9 +299,16 @@ private fun cacheMediaLocalFirst(
             val localThumb = media.localThumbPath?.let {
                 File(it).takeIf { f -> f.exists() && f.length() > 0 }
             }
-            val stored = if (localThumb != null) copyFile(localThumb, thumbTarget)
-            else cacheSnsImageToDisk(context, thumbUrl)
-            if (stored) images++
+            val stored = when {
+                localThumb != null -> copyFile(localThumb, thumbTarget)
+                else -> nativeSnsImageFile(media, thumb = true)?.let { copyFile(it, thumbTarget) }
+                    ?: false
+            }
+            if (stored) {
+                images++
+            } else if (allowDirectNetwork && cacheSnsImageToDisk(context, thumbUrl)) {
+                images++
+            }
         }
     }
     return CachedMediaCount(images, 0)
@@ -324,7 +366,10 @@ internal fun cacheAllMomentsMedia(context: Context) {
                 val medias = extractMedia(timeLine, content, postBuf)
                     .map { attachLocalCache(contextObj, userName, localId, snsIdText, it) }
                 for (media in medias) {
-                    val cached = cacheMediaLocalFirst(contextObj, media, cacheVideo = true)
+                    val cached = cacheMediaLocalFirst(
+                        contextObj, media, cacheVideo = true,
+                        allowNativeDownload = false, allowDirectNetwork = false,
+                    )
                     images += cached.images
                     videos += cached.videos
                 }

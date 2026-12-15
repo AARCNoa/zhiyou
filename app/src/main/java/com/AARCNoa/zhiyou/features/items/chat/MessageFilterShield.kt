@@ -58,7 +58,7 @@ import kotlinx.serialization.json.Json
 @Feature(
     name = "消息类型过滤屏蔽",
     categories = ["聊天"],
-    description = "按消息类型过滤屏蔽，支持私聊/群聊/公众号独立规则，生效范围控制，模板管理，黑/白名单，拦截日志"
+    description = "按消息类型过滤屏蔽，支持私聊/群聊/公众号独立规则，生效范围控制，模板管理，黑/白名单，拦截日志，@全体提醒"
 )
 object MessageFilterShield : ClickableFeature(),
     WeDatabaseListenerApi.IInsertListener,
@@ -89,8 +89,41 @@ object MessageFilterShield : ClickableFeature(),
     /** 屏蔽规则生效范围 */
     enum class ShieldScope(val value: Int, val description: String) {
         ALL_CHATS(0, "全部会话"),
-        SELECTED_CHATS(1, "仅选中群聊"),
-        EXCLUDED_CHATS(2, "排除选中群聊")
+        SELECTED_CHATS(1, "仅选中会话"),
+        EXCLUDED_CHATS(2, "排除选中会话")
+    }
+
+    /**
+     * 规则集作用于哪类会话。
+     *
+     * 「生效范围」的文案和选择器列出的联系人必须跟着规则集走：私聊规则只能选好友、
+     * 群聊规则只能选群、公众号规则只能选公众号。三种规则共用一套 [ShieldScope]，
+     * 但界面文案不能共用「群聊」，否则私聊规则会显示成“选中群聊”。
+     */
+    private enum class RuleScopeKind(
+        val subject: String,
+        val unit: String,
+        val searchHint: String,
+    ) {
+        PRIVATE("好友", "个好友", "搜索好友昵称或微信号"),
+        GROUP("群聊", "个群", "搜索群名或群ID"),
+        OA("公众号", "个公众号", "搜索公众号名称或ID"),
+    }
+
+    private fun RuleScopeKind.scopeLabel(scope: ShieldScope): String = when (scope) {
+        ShieldScope.ALL_CHATS -> when (this) {
+            RuleScopeKind.PRIVATE -> "所有私聊"
+            RuleScopeKind.GROUP -> "所有群聊"
+            RuleScopeKind.OA -> "所有公众号"
+        }
+        ShieldScope.SELECTED_CHATS -> "仅选中${subject}"
+        ShieldScope.EXCLUDED_CHATS -> "排除选中${subject}"
+    }
+
+    private fun RuleScopeKind.scopeHint(scope: ShieldScope, selectedCount: Int): String = when (scope) {
+        ShieldScope.ALL_CHATS -> "该规则集对所有${subject}生效"
+        ShieldScope.SELECTED_CHATS -> "仅对选中${subject}生效，已选 $selectedCount $unit"
+        ShieldScope.EXCLUDED_CHATS -> "排除选中${subject}，已选 $selectedCount $unit"
     }
 
     @Serializable
@@ -149,20 +182,52 @@ object MessageFilterShield : ClickableFeature(),
         MessageType.MICRO_VIDEO to "小视频"
     )
 
+    private class DecodedRules<T>(val raw: String, val value: T)
+
+    /**
+     * 规则集只在偏好变化时才需要重新反序列化。原先每条消息插入、每个气泡创建都
+     * `decodeFromString`（实测 ~2.7µs/次），热路径上每秒数十次；缓存后只剩一次字符串比较。
+     * key 是原始 JSON 文本，偏好一变 key 就不匹配，无需额外失效逻辑。
+     */
+    @Volatile
+    private var privateRulesCache: DecodedRules<ShieldRuleSet>? = null
+    @Volatile
+    private var groupRulesCache: DecodedRules<ShieldRuleSet>? = null
+    @Volatile
+    private var oaRulesCache: DecodedRules<ShieldRuleSet>? = null
+    @Volatile
+    private var targetListCache: DecodedRules<Set<String>>? = null
+
     private fun getPrivateRules(): ShieldRuleSet {
-        return runCatching { json.decodeFromString<ShieldRuleSet>(privateRulesJson) }.getOrDefault(ShieldRuleSet())
+        val raw = privateRulesJson
+        privateRulesCache?.let { if (it.raw == raw) return it.value }
+        val rules = runCatching { json.decodeFromString<ShieldRuleSet>(raw) }.getOrDefault(ShieldRuleSet())
+        privateRulesCache = DecodedRules(raw, rules)
+        return rules
     }
 
     private fun getGroupRules(): ShieldRuleSet {
-        return runCatching { json.decodeFromString<ShieldRuleSet>(groupRulesJson) }.getOrDefault(ShieldRuleSet())
+        val raw = groupRulesJson
+        groupRulesCache?.let { if (it.raw == raw) return it.value }
+        val rules = runCatching { json.decodeFromString<ShieldRuleSet>(raw) }.getOrDefault(ShieldRuleSet())
+        groupRulesCache = DecodedRules(raw, rules)
+        return rules
     }
 
     private fun getOaRules(): ShieldRuleSet {
-        return runCatching { json.decodeFromString<ShieldRuleSet>(oaRulesJson) }.getOrDefault(ShieldRuleSet())
+        val raw = oaRulesJson
+        oaRulesCache?.let { if (it.raw == raw) return it.value }
+        val rules = runCatching { json.decodeFromString<ShieldRuleSet>(raw) }.getOrDefault(ShieldRuleSet())
+        oaRulesCache = DecodedRules(raw, rules)
+        return rules
     }
 
     private fun getTargetList(): Set<String> {
-        return runCatching { json.decodeFromString<Set<String>>(targetListJson) }.getOrDefault(emptySet())
+        val raw = targetListJson
+        targetListCache?.let { if (it.raw == raw) return it.value }
+        val targetList = runCatching { json.decodeFromString<Set<String>>(raw) }.getOrDefault(emptySet())
+        targetListCache = DecodedRules(raw, targetList)
+        return targetList
     }
 
     override fun onEnable() {
@@ -340,6 +405,7 @@ object MessageFilterShield : ClickableFeature(),
             var localPrivateRules by remember { mutableStateOf(getPrivateRules()) }
             var localGroupRules by remember { mutableStateOf(getGroupRules()) }
             var localOaRules by remember { mutableStateOf(getOaRules()) }
+            var localBlockAllMention by remember { mutableStateOf(BlockAllMentionNotifications.effectiveEnabled) }
 
             var localTargetList by remember { mutableStateOf(getTargetList().toMutableSet()) }
             var showTargetSelector by remember { mutableStateOf(false) }
@@ -348,11 +414,13 @@ object MessageFilterShield : ClickableFeature(),
             // 用于 RuleSetEditor 的 scope 聊天选择
             var showScopeChatSelector by remember { mutableStateOf(false) }
             var scopeChatSelectorForRules by remember { mutableStateOf<ShieldRuleSet?>(null) }
+            var scopeChatSelectorKind by remember { mutableStateOf(RuleScopeKind.PRIVATE) }
             var scopeChatSelectorOnSave by remember { mutableStateOf<((Set<String>) -> Unit)?>(null) }
 
             if (showScopeChatSelector && scopeChatSelectorForRules != null) {
                 ScopeChatSelectorScreen(
                     rules = scopeChatSelectorForRules!!,
+                    kind = scopeChatSelectorKind,
                     onDismiss = { showScopeChatSelector = false },
                     onSave = { selectedChats ->
                         scopeChatSelectorOnSave?.invoke(selectedChats)
@@ -386,6 +454,19 @@ object MessageFilterShield : ClickableFeature(),
                                 },
                                 headlineContent = { Text("启用屏蔽消息", fontWeight = FontWeight.SemiBold) },
                                 supportingContent = { Text("关闭后所有过滤规则失效") }
+                            )
+
+                            // 原「屏蔽@全体成员提醒」独立开关并入本面板；放在总开关之外，
+                            // 否则关掉类型过滤后就再也点不到它。
+                            ListItem(
+                                modifier = Modifier.clickable { localBlockAllMention = !localBlockAllMention },
+                                trailingContent = {
+                                    Switch(checked = localBlockAllMention, onCheckedChange = null)
+                                },
+                                headlineContent = { Text("群聊提醒：屏蔽 @全体成员") },
+                                supportingContent = {
+                                    Text("去掉群聊的 @全体 通知和会话标记，消息与单独@我保留；对全部群聊生效")
+                                }
                             )
 
                             if (localMasterEnabled) {
@@ -437,9 +518,11 @@ object MessageFilterShield : ClickableFeature(),
                                 Text("私聊规则", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 RuleSetEditor(
                                     rules = localPrivateRules,
+                                    kind = RuleScopeKind.PRIVATE,
                                     onRulesChanged = { localPrivateRules = it },
-                                    onOpenScopeChatSelector = { rules, onSaveCb ->
+                                    onOpenScopeChatSelector = { rules, kind, onSaveCb ->
                                         scopeChatSelectorForRules = rules
+                                        scopeChatSelectorKind = kind
                                         scopeChatSelectorOnSave = onSaveCb
                                         showScopeChatSelector = true
                                     }
@@ -451,9 +534,11 @@ object MessageFilterShield : ClickableFeature(),
                                 Text("群聊规则", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 RuleSetEditor(
                                     rules = localGroupRules,
+                                    kind = RuleScopeKind.GROUP,
                                     onRulesChanged = { localGroupRules = it },
-                                    onOpenScopeChatSelector = { rules, onSaveCb ->
+                                    onOpenScopeChatSelector = { rules, kind, onSaveCb ->
                                         scopeChatSelectorForRules = rules
+                                        scopeChatSelectorKind = kind
                                         scopeChatSelectorOnSave = onSaveCb
                                         showScopeChatSelector = true
                                     }
@@ -465,9 +550,11 @@ object MessageFilterShield : ClickableFeature(),
                                 Text("公众号规则", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 RuleSetEditor(
                                     rules = localOaRules,
+                                    kind = RuleScopeKind.OA,
                                     onRulesChanged = { localOaRules = it },
-                                    onOpenScopeChatSelector = { rules, onSaveCb ->
+                                    onOpenScopeChatSelector = { rules, kind, onSaveCb ->
                                         scopeChatSelectorForRules = rules
+                                        scopeChatSelectorKind = kind
                                         scopeChatSelectorOnSave = onSaveCb
                                         showScopeChatSelector = true
                                     }
@@ -508,6 +595,9 @@ object MessageFilterShield : ClickableFeature(),
                             groupRulesJson = json.encodeToString(localGroupRules)
                             oaRulesJson = json.encodeToString(localOaRules)
                             targetListJson = json.encodeToString(localTargetList)
+                            if (localBlockAllMention != BlockAllMentionNotifications.effectiveEnabled) {
+                                BlockAllMentionNotifications.applyToggle(localBlockAllMention)
+                            }
                             if (!localEnableLog) shieldLog.clear()
                             showToast("设置已保存")
                             onDismiss()
@@ -521,8 +611,9 @@ object MessageFilterShield : ClickableFeature(),
     @Composable
     private fun RuleSetEditor(
         rules: ShieldRuleSet,
+        kind: RuleScopeKind,
         onRulesChanged: (ShieldRuleSet) -> Unit,
-        onOpenScopeChatSelector: (ShieldRuleSet, (Set<String>) -> Unit) -> Unit
+        onOpenScopeChatSelector: (ShieldRuleSet, RuleScopeKind, (Set<String>) -> Unit) -> Unit
     ) {
         var localEnabled by remember(rules) { mutableStateOf(rules.enabled) }
         var localBlockedTypes by remember(rules) { mutableStateOf(rules.blockedTypes.toMutableSet()) }
@@ -558,25 +649,20 @@ object MessageFilterShield : ClickableFeature(),
                         trailingContent = {
                             Text(if (localScope == scope.value) "✓" else "")
                         },
-                        headlineContent = { Text(scope.description) },
+                        headlineContent = { Text(kind.scopeLabel(scope)) },
                         supportingContent = {
-                            Text(
-                                when (scope) {
-                                    ShieldScope.ALL_CHATS -> "所有会话均生效"
-                                    ShieldScope.SELECTED_CHATS -> "仅对选中群聊生效，已选 ${localScopeChats.size} 个群"
-                                    ShieldScope.EXCLUDED_CHATS -> "排除选中群聊，已选 ${localScopeChats.size} 个群"
-                                }
-                            )
+                            Text(kind.scopeHint(scope, localScopeChats.size))
                         }
                     )
                 }
 
-                // 选中/排除群聊的管理按钮
+                // 选中/排除会话的管理按钮（好友 / 群聊 / 公众号由 kind 决定）
                 if (localScope == ShieldScope.SELECTED_CHATS.value || localScope == ShieldScope.EXCLUDED_CHATS.value) {
                     ListItem(
                         modifier = Modifier.clickable {
                             onOpenScopeChatSelector(
-                                rules.copy(scope = localScope, scopeChats = localScopeChats)
+                                rules.copy(scope = localScope, scopeChats = localScopeChats),
+                                kind,
                             ) { selectedChats ->
                                 localScopeChats = selectedChats.toMutableSet()
                                 onRulesChanged(
@@ -590,11 +676,11 @@ object MessageFilterShield : ClickableFeature(),
                         },
                         headlineContent = {
                             Text(
-                                if (localScope == ShieldScope.SELECTED_CHATS.value) "选择生效群聊"
-                                else "选择排除群聊"
+                                if (localScope == ShieldScope.SELECTED_CHATS.value) "选择生效${kind.subject}"
+                                else "选择排除${kind.subject}"
                             )
                         },
-                        supportingContent = { Text("当前已选 ${localScopeChats.size} 个群聊") }
+                        supportingContent = { Text("当前已选 ${localScopeChats.size} ${kind.unit}") }
                     )
                 }
 
@@ -644,30 +730,42 @@ object MessageFilterShield : ClickableFeature(),
         }
     }
 
-    /** 选择生效范围群聊的弹窗（带搜索） */
+    /** 选择生效范围会话的弹窗（带搜索）；列出哪类会话由 [kind] 决定。 */
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun ScopeChatSelectorScreen(
         rules: ShieldRuleSet,
+        kind: RuleScopeKind,
         onDismiss: () -> Unit,
         onSave: (Set<String>) -> Unit
     ) {
-        val groups = remember {
-            WeDatabaseApi.getContacts().filter { it.wxId.isGroupChatWxId }
+        val contacts = remember(kind) {
+            WeDatabaseApi.getContacts().filter { contact ->
+                when (kind) {
+                    RuleScopeKind.GROUP -> contact.wxId.isGroupChatWxId
+                    RuleScopeKind.OA -> contact.wxId.startsWith("gh_")
+                    RuleScopeKind.PRIVATE ->
+                        !contact.wxId.isGroupChatWxId && !contact.wxId.startsWith("gh_")
+                }
+            }
         }
         val selected = remember(rules) { rules.scopeChats.toMutableSet() }
         val listState = rememberLazyListState()
         var searchQuery by remember { mutableStateOf("") }
 
-        val filteredGroups = remember(searchQuery, groups) {
-            if (searchQuery.isBlank()) groups
-            else groups.filter { contact ->
+        val filteredContacts = remember(searchQuery, contacts) {
+            if (searchQuery.isBlank()) contacts
+            else contacts.filter { contact ->
                 contact.displayName.contains(searchQuery, ignoreCase = true) ||
                         contact.wxId.contains(searchQuery, ignoreCase = true)
             }
         }
 
-        val title = if (rules.scope == ShieldScope.SELECTED_CHATS.value) "选择生效群聊" else "选择排除群聊"
+        val title = if (rules.scope == ShieldScope.SELECTED_CHATS.value) {
+            "选择生效${kind.subject}"
+        } else {
+            "选择排除${kind.subject}"
+        }
 
         AlertDialogContent(
             title = { Text(title) },
@@ -678,13 +776,13 @@ object MessageFilterShield : ClickableFeature(),
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("搜索群名或群ID") },
+                        placeholder = { Text(kind.searchHint) },
                         singleLine = true
                     )
 
-                    if (filteredGroups.isEmpty()) {
+                    if (filteredContacts.isEmpty()) {
                         Text(
-                            "无匹配的群聊",
+                            "无匹配的${kind.subject}",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(vertical = 16.dp)
                         )
@@ -694,7 +792,7 @@ object MessageFilterShield : ClickableFeature(),
                             modifier = Modifier.heightIn(max = 400.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            items(filteredGroups, key = { it.wxId }) { contact ->
+                            items(filteredContacts, key = { it.wxId }) { contact ->
                                 val isSelected = remember(selected) { mutableStateOf(selected.contains(contact.wxId)) }
                                 ListItem(
                                     modifier = Modifier.clickable {

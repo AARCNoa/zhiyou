@@ -6,6 +6,7 @@ import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.toClassOrNull
 import com.AARCNoa.zhiyou.dexkit.DexMethodDescriptor
 import com.AARCNoa.zhiyou.features.core.BaseFeature
+import com.AARCNoa.zhiyou.features.core.FeaturesLoader
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.reflection.ClassLoaders
 import org.luckypray.dexkit.DexKitBridge
@@ -40,6 +41,23 @@ sealed interface BaseDexDelegate {
     fun findInline(dexKit: DexKitBridge): Boolean = true
 }
 
+/**
+ * 委托访问门：Dex 委托被 `.clazz` / `.field` / `.method` / `.constructor` 读取时的补水短路。
+ *
+ * [FeaturesLoader.preparedItems] 只增不减，所以 [FeaturesLoader.onDelegateAccess] 一旦返回
+ * true 就可以永久记住；返回 false（解析中/未就绪）时保持未决，保留原有的重试语义。
+ * 四种委托共用这一份判断，不必各写一遍 volatile 位与重试规则。
+ */
+internal class DelegateAccessGate {
+
+    @Volatile
+    private var resolved = false
+
+    fun pass(thisRef: BaseFeature) {
+        if (!resolved) resolved = FeaturesLoader.onDelegateAccess(thisRef)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DexClassDelegate
 // ---------------------------------------------------------------------------
@@ -55,6 +73,9 @@ class DexClassDelegate internal constructor(
     private var descriptorString: String? = null
     private var cachedClass: Class<*>? = null
     internal var cachedData: ClassData? = null
+
+    /** 首次访问时按需补水；之后只看一位 volatile，不再进 FeaturesLoader 的三次并发查表。 */
+    private val accessGate = DelegateAccessGate()
 
     /**
      * 最近一次查找命中的**全部**候选类（含被选中的那个）。
@@ -137,7 +158,12 @@ class DexClassDelegate internal constructor(
         return inlineBlock?.invoke(this, dexKit) ?: true
     }
 
-    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexClassDelegate = this
+    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexClassDelegate {
+        // 首次访问委托时按需补水：跨功能直接引用（如对话归拢用文件夹头像）时，
+        // 对方可能因未开启而没在启动阶段读过缓存。
+        accessGate.pass(thisRef)
+        return this
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -155,6 +181,8 @@ class DexFieldDelegate internal constructor(
     private var descriptorString: String? = null
     private var cachedField: Field? = null
     internal var cachedData: FieldData? = null
+
+    private val accessGate = DelegateAccessGate()
 
     val field: Field
         get() {
@@ -211,7 +239,10 @@ class DexFieldDelegate internal constructor(
         return inlineBlock?.invoke(this, dexKit) ?: true
     }
 
-    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexFieldDelegate = this
+    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexFieldDelegate {
+        accessGate.pass(thisRef)
+        return this
+    }
 
     private fun getFieldInstance(descriptor: String): Field {
         val arrow = descriptor.indexOf("->")
@@ -251,6 +282,8 @@ class DexMethodDelegate internal constructor(
     private var descriptor: DexMethodDescriptor? = null
     private var cachedMethod: Method? = null
     internal var cachedData: MethodData? = null
+
+    private val accessGate = DelegateAccessGate()
 
     /**
      * 最近一次查找命中的**全部**方法候选（含被选中的那个）。
@@ -360,7 +393,10 @@ class DexMethodDelegate internal constructor(
         return inlineBlock?.invoke(this, dexKit) ?: true
     }
 
-    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexMethodDelegate = this
+    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexMethodDelegate {
+        accessGate.pass(thisRef)
+        return this
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +414,8 @@ class DexConstructorDelegate internal constructor(
     private var descriptor: DexMethodDescriptor? = null
     private var cachedConstructor: Constructor<*>? = null
     internal var cachedData: MethodData? = null
+
+    private val accessGate = DelegateAccessGate()
 
     val constructor: Constructor<*>
         get() {
@@ -456,7 +494,10 @@ class DexConstructorDelegate internal constructor(
         return inlineBlock?.invoke(this, dexKit) ?: true
     }
 
-    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexConstructorDelegate = this
+    override fun getValue(thisRef: BaseFeature, property: KProperty<*>): DexConstructorDelegate {
+        accessGate.pass(thisRef)
+        return this
+    }
 }
 
 // ---------------------------------------------------------------------------

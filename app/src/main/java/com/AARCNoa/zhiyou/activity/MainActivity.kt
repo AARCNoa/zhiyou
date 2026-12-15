@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.edit
+import androidx.lifecycle.lifecycleScope
 import com.topjohnwu.superuser.Shell
 import com.AARCNoa.zhiyou.BuildConfig
 import com.AARCNoa.zhiyou.constants.PackageNames
@@ -71,6 +72,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.ui.draw.clip
 import com.AARCNoa.zhiyou.ui.style.SoftDivider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
 
@@ -130,7 +136,8 @@ class MainActivity : ComponentActivity() {
         var showConfirmDeleteModuleDataDialog by remember { mutableStateOf(false) }
         var showNoRootDialog by remember { mutableStateOf(false) }
         var showModifyHostPkgNameDialog by remember { mutableStateOf(false) }
-        var shortcutError by remember { mutableStateOf<String?>(null) }
+        /** 主页上任何一步动作失败都进这个弹窗：打开微信、root 脚本执行失败共用。 */
+        var actionError by remember { mutableStateOf<String?>(null) }
 
         var isLauncherIconEnabled by remember {
             mutableStateOf(
@@ -227,7 +234,7 @@ class MainActivity : ComponentActivity() {
                                 })
                                 isLaunchingWeChat = true
                             } catch (e: Exception) {
-                                shortcutError = e.message ?: "无法打开微信 (包名: $hostPkg)"
+                                actionError = e.message ?: "无法打开微信 (包名: $hostPkg)"
                             }
                         }
                     )
@@ -351,18 +358,25 @@ class MainActivity : ComponentActivity() {
                                 if (!(Shell.isAppGrantedRoot() ?: false)) {
                                     showNoRootDialog = true
                                 } else {
-                                    paths.forEach { path ->
-                                        ProcessBuilder(
-                                            "su", "-mm", "-c",
-                                            "if [ -d '$path' ]; then " +
-                                                    "find '$path' -mindepth 1 -exec rm -rf {} + ; " +
-                                                    "chmod -R 000 '$path' ; " +
-                                                    "fi"
-                                        )
-                                            .redirectErrorStream(true)
-                                            .start()
+                                    // 8 个路径合成一段脚本、只起一次 su：原来是每路径一个 su（8 次授权握手），
+                                    // 且不 waitFor、不读输出，su 被拒或 find/chmod 失败也照样 toast「操作成功」。
+                                    lifecycleScope.launch {
+                                        val outcome = runRootScript(wipeTinkerScript(paths))
+                                        val error = outcome.error
+                                        if (error == null) {
+                                            showToast(
+                                                this@MainActivity,
+                                                if (outcome.handled > 0) {
+                                                    "已清理 ${outcome.handled} 个热更新目录"
+                                                } else {
+                                                    "没有找到热更新目录，无需修复"
+                                                },
+                                            )
+                                        } else {
+                                            actionError = "修复模块加载失败：$error\n" +
+                                                    "请确认已授予 Root 权限，重启微信后重试。"
+                                        }
                                     }
-                                    showToast(this@MainActivity, "操作成功!")
                                 }
                             }) { Text("确定") }
                         })
@@ -401,12 +415,23 @@ class MainActivity : ComponentActivity() {
                                     showNoRootDialog = true
                                 } else {
                                     // if using Shell.cmd or su -c without -mm, the view of /data/user/0 is restricted
-                                    paths.forEach { path ->
-                                        ProcessBuilder("su", "-mm", "-c", "rm -rf $path")
-                                            .redirectErrorStream(true)
-                                            .start()
+                                    lifecycleScope.launch {
+                                        val outcome = runRootScript(wipeModuleDataScript(paths))
+                                        val error = outcome.error
+                                        if (error == null) {
+                                            showToast(
+                                                this@MainActivity,
+                                                if (outcome.handled > 0) {
+                                                    "已删除 ${outcome.handled} 个配置文件"
+                                                } else {
+                                                    "没有找到模块配置文件，可能已经清理过"
+                                                },
+                                            )
+                                        } else {
+                                            actionError = "清除模块数据失败：$error\n" +
+                                                    "请确认已授予 Root 权限，重启微信后重试。"
+                                        }
                                     }
-                                    showToast(this@MainActivity, "删除成功!")
                                 }
                             }) { Text("确定") }
                         })
@@ -424,14 +449,14 @@ class MainActivity : ComponentActivity() {
                         })
                 }
 
-                shortcutError?.let { error ->
+                actionError?.let { error ->
                     AlertDialog(
-                        onDismissRequest = { shortcutError = null },
+                        onDismissRequest = { actionError = null },
                         title = { Text("操作失败") },
                         text = { Text(error) },
                         confirmButton = {
                             Button(onClick = {
-                                shortcutError = null
+                                actionError = null
                             }) { Text("确定") }
                         })
                 }
@@ -589,3 +614,114 @@ class MainActivity : ComponentActivity() {
 
 private const val PROJECT_URL = "https://github.com/AARCNoa/zhiyou"
 private const val GROUP_URL = "https://t.me/zhiyou9"
+
+/** `su` 握手 + 脚本执行的总上限；超过基本是授权弹窗没点。 */
+private const val ROOT_TIMEOUT_SECONDS = 20L
+
+/** 失败回显截断长度：`find` 权限报错可能很长，全塞进弹窗反而看不清结论。 */
+private const val ROOT_OUTPUT_LIMIT = 300
+
+/** root 脚本的结果：成功时带上处理/跳过条数，失败时 `error` 是给用户看的原因。 */
+private class RootOutcome(val handled: Int, val skipped: Int, val error: String?)
+
+/**
+ * 执行一段 root 脚本：**一次** su 调用，边读输出边等退出码。
+ *
+ * 两点必须保留/补齐：
+ * - `-mm`：不带它时 su 落在独立挂载命名空间，`/data/user/0/...` 的视图受限（原「清除模块数据」注释）。
+ * - 输出与退出码：原实现 `ProcessBuilder(...).start()` 之后不管进程，su 被拒、`find` 被 SELinux 拦、
+ *   `chmod` 失败都照样 toast「操作成功」。
+ */
+private suspend fun runRootScript(script: String): RootOutcome = withContext(Dispatchers.IO) {
+    val process = try {
+        ProcessBuilder("su", "-mm", "-c", script).redirectErrorStream(true).start()
+    } catch (e: Exception) {
+        return@withContext RootOutcome(0, 0, "无法启动 su：${e.message ?: e.javaClass.simpleName}")
+    }
+    // 输出必须边跑边读：等进程结束再读，管道写满会互相卡死。
+    val output = async { process.inputStream.bufferedReader().use { it.readText() } }
+    if (!process.waitFor(ROOT_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        process.destroyForcibly()
+        output.cancel()
+        return@withContext RootOutcome(0, 0, "等待 su 超时（${ROOT_TIMEOUT_SECONDS}s），可能授权弹窗没有确认")
+    }
+    parseRootOutcome(runCatching { output.await() }.getOrDefault(""), process.exitValue())
+}
+
+/**
+ * 解析脚本约定输出：`OK:<路径>` / `SKIP:<路径>` / `FAIL:<路径>` / `COUNT:<处理数>:<跳过数>`。
+ *
+ * 条数单独由 `COUNT` 行给：路径「不存在」与「根本没有权限看」在 shell 里都是 `[ -d ]` 假，
+ * 只看退出码会漏报，把跳过数亮出来用户才知道这次是不是空操作。
+ */
+private fun parseRootOutcome(text: String, exitCode: Int): RootOutcome {
+    var handled = 0
+    var skipped = 0
+    val failed = mutableListOf<String>()
+    val noise = StringBuilder()
+    text.lineSequence().forEach { raw ->
+        val line = raw.trim()
+        when {
+            line.startsWith("OK:") -> handled++
+            line.startsWith("SKIP:") -> skipped++
+            line.startsWith("FAIL:") -> failed += line.removePrefix("FAIL:")
+            line.startsWith("COUNT:") -> {
+                val parts = line.removePrefix("COUNT:").split(":")
+                handled = parts.getOrNull(0)?.toIntOrNull() ?: handled
+                skipped = parts.getOrNull(1)?.toIntOrNull() ?: skipped
+            }
+            line.isNotEmpty() && noise.length < ROOT_OUTPUT_LIMIT ->
+                noise.append(line).append(' ')
+        }
+    }
+    if (exitCode == 0) return RootOutcome(handled, skipped, null)
+    val detail = failed.take(3).joinToString("；") { "处理失败：$it" }
+    val reason = detail.ifBlank { noise.toString().trim().take(ROOT_OUTPUT_LIMIT) }
+    return RootOutcome(handled, skipped, "退出码 $exitCode：${reason.ifBlank { "su 无输出" }}")
+}
+
+/**
+ * 「修复模块加载」脚本：清空 tinker 目录并把权限压成 000，阻止微信重写回热更新包。
+ *
+ * 9 个候选路径（`/data/data`、`/data/user/0`、`/data/user/999` × 3 个目录）合成一段脚本，
+ * 一次 su 走完；不存在的路径记为 SKIP 而不是成功。
+ *
+ * `chmod 000` 不加 `-R`：目录已被 `find -mindepth 1` 清空，`-R` 会先把目录自身去掉 x 位，
+ * 再递归读目录子项时必然 `Permission denied`（设备实测），旧写法每次都以非零码退出。
+ */
+private fun wipeTinkerScript(paths: List<String>): String = buildString {
+    append("fail=0; handled=0; skipped=0\n")
+    append("for p in")
+    paths.forEach { append(" '").append(it).append('\'') }
+    append("; do\n")
+    append("  if [ ! -d \"\$p\" ]; then skipped=\$((skipped+1)); echo \"SKIP:\$p\"; continue; fi\n")
+    append("  if find \"\$p\" -mindepth 1 -exec rm -rf {} + && chmod 000 \"\$p\"; then\n")
+    append("    handled=\$((handled+1)); echo \"OK:\$p\"\n")
+    append("  else\n")
+    append("    fail=1; echo \"FAIL:\$p\"\n")
+    append("  fi\n")
+    append("done\n")
+    append("echo \"COUNT:\$handled:\$skipped\"\n")
+    append("exit \$fail\n")
+}
+
+/**
+ * 「清除模块数据」脚本：删掉 mmkv 里的模块配置（含 .crc）。
+ *
+ * 同样一次 su 走完 4 个文件；文件本来就不存在时记 SKIP，不当成删除成功。
+ */
+private fun wipeModuleDataScript(paths: List<String>): String = buildString {
+    append("fail=0; handled=0; skipped=0\n")
+    append("for p in")
+    paths.forEach { append(" '").append(it).append('\'') }
+    append("; do\n")
+    append("  if [ ! -e \"\$p\" ]; then skipped=\$((skipped+1)); echo \"SKIP:\$p\"; continue; fi\n")
+    append("  if rm -f \"\$p\"; then\n")
+    append("    handled=\$((handled+1)); echo \"OK:\$p\"\n")
+    append("  else\n")
+    append("    fail=1; echo \"FAIL:\$p\"\n")
+    append("  fi\n")
+    append("done\n")
+    append("echo \"COUNT:\$handled:\$skipped\"\n")
+    append("exit \$fail\n")
+}

@@ -9,17 +9,17 @@ import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
 import com.AARCNoa.zhiyou.utils.WeLogger
 
-@Feature(name = "环境伪装", categories = ["系统与隐私"], description = "伪装未启用 ADB, 开发者选项或 VPN, 可能有助于通过人脸等场景下的环境安全性检测")
+@Feature(
+    name = "环境伪装",
+    categories = ["系统与隐私"],
+    description = "伪装未启用 ADB、开发者选项、VPN、无障碍服务、支付代理与银联 Root 状态",
+)
 object SpoofEnvironment : SwitchFeature(), IResolveDex {
 
     private const val TAG = "SpoofEnvironment"
 
-    /** 已并入「统一防检测」，不再单独展示。 */
-    override val hidden: Boolean
-        get() = true
-
-    /** 旧开关的历史偏好不再自动生效，只能由统一开关拉起。 */
-    override val shouldEnableOnStartup: Boolean
+    /** 默认关闭，由用户显式开启。 */
+    override val defaultEnabled: Boolean
         get() = false
 
     override fun onEnable() {
@@ -121,6 +121,7 @@ object SpoofEnvironment : SwitchFeature(), IResolveDex {
         }
 
         // 支付网络遥测里的 hasSystemProxy：只改这一个字段，不动其他网络信息。
+        // 高风控：仅本独立开关开启时执行；若 JSON 内含签名/摘要，改字段会破坏一致性。
         if (methodPayNetworkInfo.isPlaceholder) {
             WeLogger.w(TAG, "payment network info anchor not found, skip")
         } else {
@@ -138,7 +139,7 @@ object SpoofEnvironment : SwitchFeature(), IResolveDex {
         }
 
         // 银联 SDK 在支付/汇款路径把 /system/bin/su 是否存在写入 JSON 的 "root" 字段。
-        // 只改写该字段，不动其他支付参数。
+        // 只改写该字段，不动其他支付参数；高风控，且字符串替换可能破坏签名/摘要。
         if (methodUnionPayRoot.isPlaceholder) {
             WeLogger.w(TAG, "UnionPay root anchor not found, skip")
         } else {

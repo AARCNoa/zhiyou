@@ -2,6 +2,7 @@ package com.AARCNoa.zhiyou.features.api.net
 
 import com.AARCNoa.zhiyou.constants.Preferences
 import com.AARCNoa.zhiyou.features.api.net.abc.IWePacketInterceptor
+import com.AARCNoa.zhiyou.features.api.net.listener.WePacketDispatcher
 import com.AARCNoa.zhiyou.utils.WeLogger
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -16,7 +17,11 @@ object WePacketManager {
             json.take(MAX_PACKET_LOG_CHARS) + "\n...[packet log truncated; total ${json.length} chars]"
     }
 
-    fun addInterceptor(interceptor: IWePacketInterceptor) = listeners.addIfAbsent(interceptor)
+    fun addInterceptor(interceptor: IWePacketInterceptor) {
+        // 惰性启动：第一个拦截器注册时才装网络主干 hook；没有拦截器时完全不碰网络路径。
+        WePacketDispatcher.ensureStarted()
+        listeners.addIfAbsent(interceptor)
+    }
 
     fun removeInterceptor(interceptor: IWePacketInterceptor) = listeners.remove(interceptor)
 

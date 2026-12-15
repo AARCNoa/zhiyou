@@ -58,31 +58,28 @@ object ResourceFallbackGuard {
                 resourcesImpl,
                 "loadDrawableForCookie",
                 object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
+                    // 只在**原方法已经抛异常**时降级：不写 beforeHook，正常路径（每个 drawable 全量加载）
+                    // 就不再走 `invokeOriginalMethod` 反射调用原方法 —— 命中 raw svg / xml 时省一次反射。
+                    //
+                    // 依据（本机契约自检，笔记 §17）：afterHook 在原方法抛异常时仍被调用，
+                    // 且 `param.throwable` 可见；清掉 throwable 并把 result 置 null，调用方拿到的
+                    // 就是 null —— 与旧实现（beforeHook 里自己 try/invokeOriginal）的结果一致。
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val cause = param.throwable ?: return
+                        if (!cause.isMissingResource()) return
                         // 签名在不同 Android 版本是 (Resources, TypedValue, int, int) /
                         // (Resources, TypedValue, int, int, String)，0 号参数一直是 Resources
                         // wrapper —— 早先按 args[0] 取 TypedValue 恒为 null，整段兜底一次都没命中过。
                         val value = param.args.firstOrNull { it is TypedValue } as? TypedValue ?: return
                         val path = value.string ?: return
-                        // 只对 raw svg 与 xml drawable 走兜底，其它资源直接放行。
+                        // 只对 raw svg 与 xml drawable 走兜底，其它资源原样抛回。
                         val isRawSvg = path.startsWith(RAW_SVG_PREFIX) && path.endsWith(SVG_SUFFIX)
                         val isXml = path.endsWith(XML_SUFFIX)
                         if (!isRawSvg && !isXml) return
 
-                        try {
-                            param.result = XposedBridge.invokeOriginalMethod(
-                                param.method,
-                                param.thisObject,
-                                param.args,
-                            )
-                        } catch (t: Throwable) {
-                            if (t.isMissingResource()) {
-                                WeLogger.w(TAG, "missing resource, degrade to null: $path")
-                                param.result = null
-                            } else {
-                                throw t
-                            }
-                        }
+                        WeLogger.w(TAG, "missing resource, degrade to null: $path")
+                        param.result = null
+                        param.throwable = null
                     }
                 },
             )

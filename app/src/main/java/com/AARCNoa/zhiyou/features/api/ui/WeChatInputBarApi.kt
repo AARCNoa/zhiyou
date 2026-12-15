@@ -49,6 +49,7 @@ object WeChatInputBarApi : ApiFeature() {
      * 重复注册同一个监听器实例不会生效。
      */
     fun addListener(listener: IInputBarListener) {
+        ensureStarted()
         listeners.addIfAbsent(listener)
     }
 

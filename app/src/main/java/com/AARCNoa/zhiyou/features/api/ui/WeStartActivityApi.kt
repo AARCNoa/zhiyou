@@ -22,6 +22,7 @@ object WeStartActivityApi : ApiFeature() {
     private val listeners = CopyOnWriteArrayList<IStartActivityListener>()
 
     fun addListener(listener: IStartActivityListener) {
+        ensureStarted()
         listeners.addIfAbsent(listener)
     }
 

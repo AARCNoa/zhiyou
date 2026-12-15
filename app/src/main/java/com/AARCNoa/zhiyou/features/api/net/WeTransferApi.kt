@@ -152,6 +152,7 @@ object WeTransferApi : ApiFeature(), IResolveDex {
         dump: Boolean = false
     ): BeforeTransferRespProto? =
         suspendCancellableCoroutine { cont ->
+            ensureStarted()
             val reqBytes = BeforeTransferReqProto(userName = memberId, groupId = groupId).encode()
             WePacketHelper.sendCgiRaw("/cgi-bin/mmpay-bin/beforetransfer", 2783, 0, 0, reqBytes) {
                 onSuccess { bytes ->
@@ -199,6 +200,7 @@ object WeTransferApi : ApiFeature(), IResolveDex {
         checknameSign: String?,
         nameFieldMode: NameFieldMode = NameFieldMode.MASKED
     ): PlaceOrderResult {
+        ensureStarted()
         val deferred = CompletableDeferred<PlaceOrderResult>()
         val nameField = if (nameFieldMode == NameFieldMode.BLANK) "" else ctx.maskedRealName
         val scene = try {

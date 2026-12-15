@@ -20,10 +20,15 @@ fun getTopMostActivity(allowPaused: Boolean = false): Activity? = runCatching {
     @Suppress("UNCHECKED_CAST")
     val activities = mActivitiesField.get(currentActivityThread) as ArrayMap<IBinder, ActivityThread.ActivityClientRecord>
 
-    activities.values
-        .filter { record -> allowPaused || pausedField.get(record) == false }
-        .mapNotNull { record -> activityField.get(record) as? Activity }
-        .lastOrNull()
+    // 从栈顶往下找「最后一个仍在前台」的 Activity：原来 `values.filter + mapNotNull + lastOrNull`
+    // 每次调用要建三个中间集合，而朋友圈滚动 / 首帧会按事件反复调到这里（几十次每秒）。
+    // `ArrayMap` 的迭代顺序就是索引顺序，所以倒序找到的第一个就是原来的 `lastOrNull()`。
+    for (i in activities.size - 1 downTo 0) {
+        val record = activities.valueAt(i)
+        if (!allowPaused && pausedField.get(record) != false) continue
+        (activityField.get(record) as? Activity)?.let { return@runCatching it }
+    }
+    null
 }.getOrElse {
     WeLogger.e("getTopMostActivity", "failed to get top-most activity", it)
     null

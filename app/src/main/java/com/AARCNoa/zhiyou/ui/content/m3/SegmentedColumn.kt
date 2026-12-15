@@ -259,6 +259,22 @@ fun SegmentedColumn(
                             }
                         }
 
+                        // 展开/收起用的裁剪 Shape **一个实例**就够：进度在 `createOutline` 里读，
+                        // 图层每帧只是调它。原来在 `graphicsLayer {}` 里每帧 new 一个匿名 Shape，
+                        // 展开动画期间 N 项 × 60fps 全是短命对象。
+                        val collapseShape = remember(index) {
+                            object : Shape {
+                                override fun createOutline(
+                                    size: Size,
+                                    layoutDirection: LayoutDirection,
+                                    density: Density,
+                                ): Outline {
+                                    val progress = progresses[index].value.coerceAtLeast(0f)
+                                    return Outline.Rectangle(Rect(0f, 0f, size.width, size.height * progress))
+                                }
+                            }
+                        }
+
                         Box(
                             modifier = Modifier
                                 .zIndex(if (itemData.visible) (allItems.size - index).toFloat() else -index.toFloat())
@@ -271,13 +287,9 @@ fun SegmentedColumn(
                                     // Defer state reading into the drawing phase.
                                     // This prevents the animation progression from causing frame-by-frame recompositions.
                                     val currentProgress = progresses[index].value
-                                    val safeProgress = currentProgress.coerceAtLeast(0f)
 
                                     clip = true
-                                    this.shape = object : Shape {
-                                        override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) =
-                                            Outline.Rectangle(Rect(0f, 0f, size.width, size.height * safeProgress))
-                                    }
+                                    this.shape = collapseShape
                                     alpha = (currentProgress * 1.5f).coerceIn(0f, 1f)
                                 }
                         ) {

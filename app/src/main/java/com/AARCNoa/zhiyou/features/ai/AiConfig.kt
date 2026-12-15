@@ -26,10 +26,11 @@ import java.net.UnknownHostException
  *
  * 状态判定（唯一的「已激活」口径，[Status.verified]）：
  *  - 配置齐全（地址 / Key / 模型都有值）**且**最近一次真实请求成功 → 已激活；
- *  - 任何一次真实调用失败（非 2xx、超时、DNS、解析失败…）→ 立即置为未激活并记录原因；
+ *  - 失败原因指向配置或服务端（非 2xx、DNS 失败、响应解析失败…）→ 置为未激活并记录原因；
+ *  - 连接中断 / 超时 / 握手失败属于瞬时网络故障，只记日志，不推翻已激活状态；
  *  - 保存配置时必须先做一次真实连通性校验（[verify]），校验不通过**不落库**。
  *
- * 存储：MMKV `wekit_prefs`，键见 [KEY_URL] 等。旧版本分功能存储的
+ * 存储：MMKV `mm_prefs`，键见 [KEY_URL] 等。旧版本分功能存储的
  * `ai_reply_api_*` / `smart_reply_api_*` 会在首次读取时自动迁移过来，
  * 迁移后不再写入旧键（保留它们只是为了回退旧版本时配置还在）。
  */
@@ -470,7 +471,7 @@ object AiConfig {
         WeLogger.i(TAG, "AI status -> 已激活（model=$model）")
     }
 
-    /** 任意一次真实调用失败 → 立即降级为「AI 未激活」，并记下失败原因。 */
+    /** 调用失败且原因指向配置或服务端 → 降级为「AI 未激活」，并记下失败原因。 */
     fun markInactive(reason: String?) {
         if (!prefsAvailable) return
         val detail = reason?.trim().orEmpty()
@@ -781,7 +782,8 @@ object AiConfig {
      *
      * 状态联动在这里做，各功能不需要自己判断：
      *  - 成功 → [markActive]（卡片回到「AI 已激活」）；
-     *  - 失败 → [markInactive]（卡片立刻变「AI 未激活」并显示原因）。
+     *  - 配置不可用 / 服务端报错 → [markInactive]（卡片变「AI 未激活」并显示原因）；
+     *  - 瞬时网络故障只记日志，保持原状态。
      *
      * @param tools OpenAI 的 `tools` 数组；null 表示普通对话。调用方负责按场景裁剪，
      *              全量注入会每轮多消耗约 3k token。

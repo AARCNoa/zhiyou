@@ -60,6 +60,15 @@ object AiTools {
     const val REPORT_IMPORTANT_EVENT = "report_important_event"
 
     /**
+     * 真正**不需要参数**的工具：入口的参数校验会放行空 arguments。
+     *
+     * 其余工具都必须带一个 JSON 对象 —— 空串不是「没参数」，而是模型漏写了参数
+     * （或输出被截断），照旧执行会拿空对象把档案整份重写一遍。
+     * 旧的 `note_style` 放进来是因为它走到自己的分支会回一句更具体的迁移提示。
+     */
+    private val NO_ARGUMENT_TOOLS = setOf(LOAD_EARLIER_MEMORIES, "note_style")
+
+    /**
      * 审查提案的**单片上限**：审查按每片 150 条切，这几个数字都按片算。
      *
      * 另有 `MAX_TOTAL_*` 按整次审查算（14 片累计），防止一次审查把档案删空。
@@ -698,8 +707,17 @@ object AiTools {
             // 输出被服务商的长度上限截断时 arguments 是一段坏 JSON；toObject() 会静默返回空对象，
             // update_profile 于是写了个空档案并回复 ok，整片记录就这么丢了。
             // 在入口统一拦一道，模型收到错误后可以拆小重试。
-            if (call.arguments.isNotBlank() && parseObject(call.arguments) == null) {
-                return error("参数不是合法 JSON（多为单次输出过长被截断），减少单次写入量后重试。")
+            //
+            // 空串同样要拦：原来只判 `isNotBlank() && parse 失败`，空参数直接放行 ——
+            // update_profile 会拿空对象把原档整份重写一遍并回 ok，模型以为写成功了。
+            // 只有真正无参的工具（load_earlier_memories，以及旧的 note_style）才允许空参数。
+            if (call.name !in NO_ARGUMENT_TOOLS) {
+                if (call.arguments.isBlank()) {
+                    return error("缺少参数：${call.name} 需要一个 JSON 对象，按工具说明补齐后重试。")
+                }
+                if (parseObject(call.arguments) == null) {
+                    return error("参数不是合法 JSON（多为单次输出过长被截断），减少单次写入量后重试。")
+                }
             }
             when (call.name) {
                 GET_CHAT_HISTORY -> history(wxId, call.arguments)

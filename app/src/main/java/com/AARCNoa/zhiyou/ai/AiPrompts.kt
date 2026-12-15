@@ -359,6 +359,12 @@ object AiPrompts {
          * 放在档案之前 —— 档案是最后读到、最该被记住的一段，不要被一串标题打断。
          */
         reportedEvents: List<String> = emptyList(),
+        /**
+         * 已经算好的记忆切分。**一次请求里记忆只排一次序**：调用方还要拿 `earlier` 去做
+         * 分页交付（`load_earlier_memories`），默认值只是给「只渲提示词」的调用方便利，
+         * 真跑一次建议时由 [AiSuggestEngine] 传进来，免得同一份记忆被排序两遍。
+         */
+        memories: AiMemoryView.Split = AiMemoryView.of(profile),
     ): String = buildString {
         appendLine("${dayLabel}的聊天：")
         appendLine(transcript.ifBlank { "（没有聊天记录）" })
@@ -377,7 +383,7 @@ object AiPrompts {
         appendLine()
         appendLine("对方的档案（用来理解他的话，不要当话题翻出来）：")
         appendLine("标签：${tagLine(profile)}")
-        appendLine(memoryBlock(profile))
+        appendLine(memoryBlock(memories))
         if (hasImage) {
             appendLine()
             append("附带了对方这一轮发的图片，对应记录里这一串 [图片] 中的一张。")
@@ -461,9 +467,8 @@ object AiPrompts {
      * 序号是**全档序号**：翻出来的 `#12` 与这里看到的 `#358` 属于同一套编号，
      * `read_memory(numbers=[12])` 直接可用，不会错位。
      */
-    private fun memoryBlock(profile: AiProfile): String {
-        if (profile.memories.isEmpty()) return "记忆（★ 为关键事件）：（暂无）"
-        val split = AiMemoryView.of(profile)
+    private fun memoryBlock(split: AiMemoryView.Split): String {
+        if (split.recent.isEmpty() && split.earlier.isEmpty()) return "记忆（★ 为关键事件）：（暂无）"
         val head = if (split.earlier.isEmpty()) {
             "记忆（★ 为关键事件）"
         } else {

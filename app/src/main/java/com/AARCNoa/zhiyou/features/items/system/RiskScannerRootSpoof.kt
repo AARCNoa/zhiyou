@@ -25,13 +25,9 @@ object RiskScannerRootSpoof : SwitchFeature(), IResolveDex {
 
     private const val TAG = "RiskScannerRootSpoof"
 
-    /** 已并入「统一防检测」，不在功能列表单独展示。 */
-    override val hidden: Boolean
-        get() = true
-
-    /** 内置常驻：没有开关，主进程与 RiskScanner 进程都生效。 */
-    override val isBuiltIn: Boolean
-        get() = true
+    /** 默认关闭。 */
+    override val defaultEnabled: Boolean
+        get() = false
 
     override val targetProcessMask: Int
         get() = TargetProcesses.PROC_MAIN or TargetProcesses.PROC_HOTPOT

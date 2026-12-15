@@ -8,6 +8,7 @@ import de.robv.android.xposed.XposedBridge
 import dev.ujhhgtg.reflekt.reflected.BaseReflectedMethod
 import dev.ujhhgtg.reflekt.reflected.ReflectedConstructor
 import dev.ujhhgtg.reflekt.reflekt
+import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.dexkit.dsl.BaseDexDelegate
 import com.AARCNoa.zhiyou.dexkit.dsl.DexConstructorDelegate
 import com.AARCNoa.zhiyou.dexkit.dsl.DexMethodDelegate
@@ -48,6 +49,17 @@ abstract class BaseFeature {
      */
     open val runsInNonMainProcess: Boolean
         get() = false
+
+    /**
+     * 本功能在 onEnable 里会直接复用的其它功能。
+     *
+     * 惰性启动后，未开启的功能不会在启动阶段读 dex 缓存；如果 A 的 onEnable 直接调用
+     * B 的共享方法（例如对话归拢复用自定义好友头像的渲染 hook），B 的委托会在主线程
+     * 触发同步 DexKit 解析。声明在这里后，[FeaturesLoader] 会把 B 的缓存一并纳入
+     * 启动读取/后台适配，但**不会**调用 B 的 startup()，不会把 B 真正启用。
+     */
+    open val dexDependencies: List<BaseFeature>
+        get() = emptyList()
 
     val displayName: String
         get() = "${categories.joinToString(",")}/$name"
@@ -147,6 +159,19 @@ abstract class BaseFeature {
         // 但 isActive 仍会被置真，后台补适配后也不会再启动。这里直接拒绝，等解析完成后再启动。
         if (FeaturesLoader.isAwaitingDexResolution(this)) {
             WeLogger.d(TAG, "defer enabling $displayName: dex resolution in progress")
+            return
+        }
+        // 惰性启动：功能被关闭时启动阶段不会读它的 dex 缓存；用户第一次打开开关时在这里补齐。
+        // 缓存缺失/失效会同步解析一次（通常只发生在首次安装/微信升级后的第一次开启）。
+        if (this is IResolveDex && !FeaturesLoader.prepareDexFor(this)) {
+            WeLogger.d(TAG, "defer enabling $displayName: dex cache not ready")
+            return
+        }
+        // A 的 onEnable 会直接复用 B 的委托（如对话归拢 → 文件夹头像）；B 未就绪时
+        // 先不启动 A，等后台适配结束再补启动，避免主线程同步解析。
+        if (!FeaturesLoader.prepareDependenciesFor(this)) {
+            WeLogger.d(TAG, "defer enabling $displayName: dex dependencies not ready")
+            FeaturesLoader.onEnableDeferred(this)
             return
         }
 

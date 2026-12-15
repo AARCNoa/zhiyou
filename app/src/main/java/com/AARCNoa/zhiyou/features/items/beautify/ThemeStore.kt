@@ -309,6 +309,12 @@ object ThemeStore : ClickableFeature() {
         restoreDefault()
         registerCallbacks(false)
         restoredThemeId = null
+        // BaseFeature.disable() 已经执行过 unhookAll()；这些幂等标记必须一起复位，
+        // 否则再次开启时 ensureXxxHooks() 会直接 return，主题 hook 装不回来。
+        chatHooksInstalled = false
+        backgroundHooksInstalled = false
+        overlayHooksInstalled = false
+        bounceHooksInstalled = false
     }
 
     /**

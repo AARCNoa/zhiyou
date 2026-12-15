@@ -21,18 +21,17 @@
 
 ## 数据目录
 
-模块数据根目录：`/sdcard/Android/data/<宿主包名>/WCX/`
+模块数据根目录：`/sdcard/Android/data/<宿主包名>/cache/wxastore/`
 
 ```none
-WCX/
-├── logs/        运行日志（wcx-YYYY-MM-DD.log）
-├── crashes/     崩溃日志（需开启「调试 / 崩溃拦截」）
+cache/wxastore/
+├── logs/        运行日志（log-YYYY-MM-DD.log）
+├── trace/       崩溃日志（需开启「调试 / 崩溃拦截」）
 ├── dex_cache/   DexKit 锚点缓存（自动生成，删掉会重扫）
-├── assets/      自定义气泡（left_bubble.9.png / right_bubble.9.png）
-└── stickers/    贴纸包（每个子目录一包）
+└── assets/      自定义气泡（left_bubble.9.png / right_bubble.9.png）
 ```
 
-导出与下载的图片、语音、文件存放在 `Download/zhiyou/`。
+导出与下载的图片、语音、文件存放在 `Download/wxastore/`。
 
 AI 数据不在上面这个目录，而在微信的私有目录里（同样卸载不丢）：
 
@@ -47,7 +46,7 @@ AI 数据不在上面这个目录，而在微信的私有目录里（同样卸�
 
 ## 配置存储
 
-配置写 MMKV：`/data/data/<宿主包名>/files/mmkv/wekit_prefs`（多开为
+配置写 MMKV：`/data/data/<宿主包名>/files/mmkv/mm_prefs`（多开为
 `/data/user/<用户 ID>/<宿主包名>/files/mmkv/`）。
 
 - 卸载模块**不会**丢配置——文件在微信数据目录里；

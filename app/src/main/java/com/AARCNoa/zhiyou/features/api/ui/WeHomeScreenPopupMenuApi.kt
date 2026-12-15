@@ -45,6 +45,7 @@ object WeHomeScreenPopupMenuApi : ApiFeature(), IResolveDex {
     private val providers = ProviderRegistry<IMenuItemsProvider>()
 
     fun addProvider(provider: IMenuItemsProvider) {
+        ensureStarted()
         providers.register(provider)
     }
 

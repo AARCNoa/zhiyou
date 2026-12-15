@@ -66,7 +66,15 @@ abstract class WePrefs protected constructor() : SharedPreferences, SharedPrefer
             "wcx_team_pending" to "team_pending",
         )
 
-        val default by lazy {
+        /**
+         * 进程内唯一的偏好实例。
+         *
+         * 用 PUBLICATION 而不是默认的 SYNCHRONIZED：这个 getter 在每一次读开关时都会走到
+         * （`prefOption` 的 getValue、[com.AARCNoa.zhiyou.constants.Preferences] 的每个委托），
+         * SYNCHRONIZED 会给每次读取加一次 monitor 进出。初始化体是幂等的
+         * （MMKV 对同一 id 返回同一个句柄，旧 key 迁移带 contains 判断），并发重复执行无副作用。
+         */
+        val default by lazy(LazyThreadSafetyMode.PUBLICATION) {
             MmkvPrefsImpl(PREFS_NAME).also { prefs ->
                 LEGACY_KEY_RENAMES.forEach { (oldKey, newKey) ->
                     runCatching {
@@ -146,113 +154,57 @@ abstract class WePrefs protected constructor() : SharedPreferences, SharedPrefer
 
         // -- Delegate properties --
 
-        fun prefOption(key: String, default: String): ReadWriteProperty<Any?, String> =
-            object : ReadWriteProperty<Any?, String> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): String =
-                    getStringOrDef(key, default)
+        /**
+         * 偏好代理的唯一模板：读键、写键两个动作由各类型注入。
+         *
+         * 原先每种类型各写一份 `object : ReadWriteProperty`（getValue / setValue 各一遍），
+         * 同一条读写规则要同步改 8 处；现在模板只有这一份，各类型只声明自己的存取动作，
+         * 新增一种可存的类型 = 一个 codec + 一个一行工厂。
+         */
+        private class PrefDelegate<T>(
+            private val key: String,
+            private val defValue: T,
+            private val read: (String, T) -> T,
+            private val write: (String, T) -> Unit,
+        ) : ReadWriteProperty<Any?, T> {
 
-                override fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
-                    putString(key, value)
-                }
+            override fun getValue(thisRef: Any?, property: KProperty<*>): T = read(key, defValue)
+
+            override fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
+                write(key, value)
             }
+        }
+
+        fun prefOption(key: String, default: String): ReadWriteProperty<Any?, String> =
+            PrefDelegate(key, default, { k, d -> getStringOrDef(k, d) }, { k, v -> putString(k, v) })
 
         fun prefOption(key: String, default: Int): ReadWriteProperty<Any?, Int> =
-            object : ReadWriteProperty<Any?, Int> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): Int =
-                    getIntOrDef(key, default)
-
-                override fun setValue(thisRef: Any?, property: KProperty<*>, value: Int) {
-                    putInt(key, value)
-                }
-            }
+            PrefDelegate(key, default, { k, d -> getIntOrDef(k, d) }, { k, v -> putInt(k, v) })
 
         fun prefOption(key: String, defValue: Boolean): ReadWriteProperty<Any?, Boolean> =
-            object : ReadWriteProperty<Any?, Boolean> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): Boolean =
-                    default.getBoolean(key, defValue)
-
-                override fun setValue(thisRef: Any?, property: KProperty<*>, value: Boolean) {
-                    putBool(key, value)
-                }
-            }
+            PrefDelegate(key, defValue, { k, d -> default.getBoolean(k, d) }, { k, v -> putBool(k, v) })
 
         fun prefOption(key: String, default: Long): ReadWriteProperty<Any?, Long> =
-            object : ReadWriteProperty<Any?, Long> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): Long =
-                    getLongOrDef(key, default)
-
-                override fun setValue(thisRef: Any?, property: KProperty<*>, value: Long) {
-                    putLong(key, value)
-                }
-            }
+            PrefDelegate(key, default, { k, d -> getLongOrDef(k, d) }, { k, v -> putLong(k, v) })
 
         fun prefOption(key: String, default: Float): ReadWriteProperty<Any?, Float> =
-            object : ReadWriteProperty<Any?, Float> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): Float =
-                    getFloatOrDef(key, default)
-
-                override fun setValue(thisRef: Any?, property: KProperty<*>, value: Float) {
-                    putFloat(key, value)
-                }
-            }
+            PrefDelegate(key, default, { k, d -> getFloatOrDef(k, d) }, { k, v -> putFloat(k, v) })
 
         fun prefOption(key: String, default: Set<String>): ReadWriteProperty<Any?, Set<String>> =
-            object : ReadWriteProperty<Any?, Set<String>> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): Set<String> =
-                    getStringSetOrDef(key, default)
-
-                override fun setValue(
-                    thisRef: Any?,
-                    property: KProperty<*>,
-                    value: Set<String>
-                ) {
-                    putStringSet(key, value)
-                }
-            }
+            PrefDelegate(key, default, { k, d -> getStringSetOrDef(k, d) }, { k, v -> putStringSet(k, v) })
 
         fun prefOption(key: String, defValue: ByteArray): ReadWriteProperty<Any?, ByteArray> =
-            object : ReadWriteProperty<Any?, ByteArray> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): ByteArray =
-                    default.getBytesOrDefault(key, defValue)
-
-                override fun setValue(
-                    thisRef: Any?,
-                    property: KProperty<*>,
-                    value: ByteArray
-                ) {
-                    default.putBytes(key, value)
-                }
-            }
+            PrefDelegate(key, defValue, { k, d -> default.getBytesOrDefault(k, d) }, { k, v -> default.putBytes(k, v) })
 
         @JvmName("prefOptionNullable")
         fun prefOption(key: String, defValue: String?): ReadWriteProperty<Any?, String?> =
-            object : ReadWriteProperty<Any?, String?> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): String? =
-                    getStringOrDef(key, defValue)
-
-                override fun setValue(
-                    thisRef: Any?,
-                    property: KProperty<*>,
-                    value: String?
-                ) {
-                    default.putString(key, value)
-                }
-            }
+            PrefDelegate(key, defValue, { k, d -> getStringOrDef(k, d) }, { k, v -> default.putString(k, v) })
 
         @JvmName("prefOptionNullableBytes")
         fun prefOption(key: String, defValue: ByteArray?): ReadWriteProperty<Any?, ByteArray?> =
-            object : ReadWriteProperty<Any?, ByteArray?> {
-                override fun getValue(thisRef: Any?, property: KProperty<*>): ByteArray? =
-                    default.getBytes(key, defValue)
-
-                override fun setValue(
-                    thisRef: Any?,
-                    property: KProperty<*>,
-                    value: ByteArray?
-                ) {
-                    if (value != null) default.putBytes(key, value) else remove(key)
-                }
-            }
+            PrefDelegate(key, defValue, { k, d -> default.getBytes(k, d) }, { k, v ->
+                if (v != null) default.putBytes(k, v) else remove(k)
+            })
 
         inline fun <reified T : Any> prefOption(
             key: String,

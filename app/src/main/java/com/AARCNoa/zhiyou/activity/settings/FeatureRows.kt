@@ -24,9 +24,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.AARCNoa.zhiyou.constants.Preferences
-import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.BaseFeature
 import com.AARCNoa.zhiyou.features.core.ClickableFeature
+import com.AARCNoa.zhiyou.features.core.FeatureKind
+import com.AARCNoa.zhiyou.features.core.FeatureMeta
+import com.AARCNoa.zhiyou.features.core.FeatureRuntime
 import com.AARCNoa.zhiyou.features.core.FeaturesProvider
 import com.AARCNoa.zhiyou.features.core.OverlayFeature
 import com.AARCNoa.zhiyou.features.core.SwitchFeature
@@ -54,25 +56,58 @@ internal val LocalFeatureOverlayHost = staticCompositionLocalOf<((OverlayFeature
 // ---------------------------------------------------------------------------
 
 /**
- * 用户可见的功能清单，也是所有计数与清单的唯一口径。
+ * 当前版本仍需实例化才能判断可用性的功能名。
  *
- * 两类条目不进 UI：
- * - [ApiFeature]：模块内部能力层（消息发送、数据库、菜单注册等），只被功能代码调用，
- *   没有开关、也不属于任何分类。它们在 [FeaturesProvider.ALL_HOOK_ITEMS] 里，
- *   直接展示会被当成「已关闭的功能」。
- * - `unavailableReason != null`：当前微信版本用不上（例如只在 8.0.80+ 生效的崩溃防御）。
- *   搜索与分类二级早已按此隐藏，此前「已启用 / 全部功能 / 统计卡」漏了，
- *   于是出现「显示已启用却搜不到」。
- * - 主题商城：已有「设置 → 微信主题」专用入口，不在功能清单重复展示。
+ * 目前只有「禁用『转发截图』提示」覆盖了 unavailableReason；其余功能只看元数据即可。
+ * 新增版本门槛功能时加到这里，避免把版本逻辑复制进元数据。
  */
-internal val userVisibleFeatures: List<BaseFeature> =
-    FeaturesProvider.ALL_HOOK_ITEMS.filter {
-        it !is ApiFeature && !it.hidden && it.unavailableReason == null && it.name != "主题商城"
+private val VERSION_GATED_NAMES = setOf("禁用「转发截图」提示")
+
+private fun isAvailableInCurrentHost(meta: FeatureMeta): Boolean {
+    if (meta.name !in VERSION_GATED_NAMES) return true
+    val feature = runCatching { FeatureRuntime.instanceOf(meta) }.getOrNull() as? SwitchFeature
+    return feature?.unavailableReason == null
+}
+
+/**
+ * 设置页用户可见的元数据清单，也是所有计数与清单的唯一口径。
+ *
+ * 三类条目不进 UI：
+ * - [FeatureKind.API]：模块内部能力层（消息发送、数据库、菜单注册等），只被功能代码调用，
+ *   没有开关、也不属于任何分类。
+ * - 当前微信版本用不上（例如只在 8.0.80+ 生效的崩溃防御）：由 [isAvailableInCurrentHost] 判断。
+ * - 主题商城：已有「设置 → 微信主题」专用入口，不在功能清单重复展示。
+ *
+ * 这里只读构建期档案，不创建功能对象；行进入组合区后才通过 [featureFor] 取实例。
+ */
+internal val visibleFeatureMetas: List<FeatureMeta> =
+    FeaturesProvider.ALL_META.filter { meta ->
+        meta.kind != FeatureKind.API &&
+            !meta.hidden &&
+            meta.name != "主题商城" &&
+            isAvailableInCurrentHost(meta)
     }
 
-/** [userVisibleFeatures] 里真正带开关的项；统计与「已启用」清单都以此为准。 */
-internal val toggleableFeatures: List<SwitchFeature> =
-    userVisibleFeatures.filterIsInstance<SwitchFeature>()
+/** 带开关的元数据；统计与清单只看期望状态，不读实例。 */
+internal val toggleableMetas: List<FeatureMeta> =
+    visibleFeatureMetas.filter {
+        it.kind == FeatureKind.SWITCH || it.kind == FeatureKind.CLICKABLE
+    }
+
+/** 只取被点到的功能实例；未交互的功能不创建。 */
+internal fun featureFor(meta: FeatureMeta): BaseFeature =
+    FeatureRuntime.instanceOf(meta)
+
+/**
+ * 需要「实例」的页面（自检 / 诊断）用的清单：**身份与顺序都来自 [visibleFeatureMetas]**。
+ *
+ * 原来这里是第二套判据（`ALL_HOOK_ITEMS.filter { !is ApiFeature && !hidden && unavailableReason == null … }`），
+ * 与元数据口径各写一遍 `hidden` / API / 主题商城 / 版本门槛，改一处漏一处；
+ * 而且 `ALL_HOOK_ITEMS` 一读就实例化全部约 290 个功能。现在只有一套过滤，实例按需取。
+ */
+internal val userVisibleFeatures: List<BaseFeature> by lazy {
+    visibleFeatureMetas.map { FeatureRuntime.instanceOf(it) }
+}
 
 /** 分类行：圆角图标 + 分类名 + 启用概况 + 小进度条 + 右箭头（主页分类半屏卡片复用）。 */
 @Composable
@@ -206,9 +241,25 @@ internal fun CatRow(
             ) {
                 Preferences.hiddenContactsMasterEnabled = true
                 // 总闸从关变开时，其它已经显式开启的面也一起启动，不必等下次冷启动。
-                toggleableFeatures
-                    .filter { it !== item && SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in it.categories }
-                    .forEach { runCatching { it.startup() } }
+                // 只创建本分类的功能，不为了这一下把 288 个实例全拉起来。
+                val failed = mutableListOf<String>()
+                toggleableMetas
+                    .filter {
+                        it.name != item.name &&
+                            SwitchFeature.CATEGORY_WITH_MASTER_SWITCH in it.categories
+                    }
+                    .forEach { meta ->
+                        // 原来这里是裸 `runCatching { startup() }`：某个面启动失败，
+                        // 用户看到的是「总闸开了、那个面还是不生效」，日志里却没有任何痕迹。
+                        runCatching { featureFor(meta).startup() }
+                            .onFailure {
+                                WeLogger.e("CatRow", "补开总闸时启动失败: ${meta.name}", it)
+                                failed += meta.name
+                            }
+                    }
+                if (failed.isNotEmpty()) {
+                    showToast("${failed.size} 个功能启动失败，详见日志")
+                }
             }
             WePrefs.putBool(configKey, requested)
             item.isEnabled = requested

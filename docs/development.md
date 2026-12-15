@@ -29,14 +29,14 @@ app/build/outputs/apk/legacy/release/app-legacy-arm64-v8a-release-unsigned.apk
 
 ## 版本与发布
 
-- `versionCode` / `versionName` 在 `app/build.gradle.kts` **手工维护**（当前 `4` / `"1.3"`），
+- `versionCode` / `versionName` 在 `app/build.gradle.kts` **手工维护**（当前 `5` / `"1.4"`），
   发版只改这两行，`versionCode` 只能加不能减。
 - 应用内更新读仓库根的 `update.json`：**每次发版必须同步它的 `versionCode` 与下载地址**，
   否则客户端收不到提示。发版时按顺序改三处：`build.gradle.kts` 的版本号 → `update.json` 的
   `versionCode`/`versionName`/下载地址 → 提交并推送；清单不更新，客户端就一直认为没有新版。
 - `BuildConfig.BRAND` 是对外显示名（取「知友」），标题、设置入口、关于页一律用它。
-- `BuildConfig.TAG` 固定 `WCX`，**不要改**：日志目录 `/sdcard/Android/data/<宿主>/WCX/`、
-  MMKV 文件名与 Intent key 都依赖它。改名会迁移数据目录并丢掉 dex 缓存。
+- `BuildConfig.TAG` 固定 `WCX`，**不要改**：logcat 的 `E/WCX`、`W/WCX` 与两个 Intent key 都依赖它。
+  数据目录（`cache/wxastore/`）与 MMKV 文件名已经中性化，不再跟随 TAG。
 - 签名顺序：`WEKIT_KEYSTORE_*` 环境变量 → gradle 属性 → `~/wcx-keystore.jks` 等；
   都找不到时 **不签名，也不回退 debug 证书**。CI 用 secrets 里的固定 keystore，缺失即不出包。
 
@@ -50,5 +50,5 @@ bash scripts/install-apk.sh path/to/xxx.apk        # 指定包
 脚本行为：唤醒屏幕 → force-stop → `install -r` → 再 force-stop → 冷启动 → 汇总 `E/WCX`、`W/WCX`。
 
 - 必须装完再 force-stop 一次，否则新进程会用旧 APK 路径加载 `.so`；
-- 日志：`/sdcard/Android/data/<宿主包名>/WCX/logs/wcx-YYYY-MM-DD.log`；
+- 日志：`/sdcard/Android/data/<宿主包名>/cache/wxastore/logs/log-YYYY-MM-DD.log`；
 - `logcat -c` 会清掉现场，非必要不清。

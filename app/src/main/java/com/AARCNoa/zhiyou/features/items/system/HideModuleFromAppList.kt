@@ -1,6 +1,8 @@
 package com.AARCNoa.zhiyou.features.items.system
 
 import android.app.ApplicationPackageManager
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import dev.ujhhgtg.reflekt.reflekt
@@ -13,6 +15,14 @@ import com.AARCNoa.zhiyou.utils.WeLogger
 object HideModuleFromAppList : SwitchFeature() {
 
     private const val TAG = "HideModuleFromAppList"
+
+    /**
+     * 统一防检测默认开启：模块包名对微信的包查询不可见。
+     *
+     * 这是“环境检测”链上的存在性入口，默认关闭等于把模块包名直接暴露给
+     * PackageManager 查询；设置页入口走 ActivityProxy，不依赖这些查询。
+     */
+    override val defaultEnabled: Boolean = true
 
     override fun onEnable() {
         ApplicationPackageManager::class.reflekt().apply {
@@ -50,6 +60,46 @@ object HideModuleFromAppList : SwitchFeature() {
                     if (pkg == PackageNames.MODULE) {
                         throwable = PackageManager.NameNotFoundException(pkg)
                         WeLogger.i(TAG, "thrown NameNotFoundException from PackageManager::getApplicationInfo")
+                    }
+                }
+            }
+
+            // 列表型查询：getPackageInfo 抛异常不够，微信仍可能从全量列表里看到模块包名。
+            methods {
+                name = "getInstalledPackages"
+                parameters { it.size == 1 && it[0] == Int::class.javaPrimitiveType }
+            }.forEach {
+                it.hookAfter {
+                    @Suppress("UNCHECKED_CAST")
+                    val list = result as? List<PackageInfo> ?: return@hookAfter
+                    if (list.any { info -> info.packageName == PackageNames.MODULE }) {
+                        result = list.filterNot { info -> info.packageName == PackageNames.MODULE }
+                    }
+                }
+            }
+
+            methods {
+                name = "getInstalledApplications"
+                parameters { it.size == 1 && it[0] == Int::class.javaPrimitiveType }
+            }.forEach {
+                it.hookAfter {
+                    @Suppress("UNCHECKED_CAST")
+                    val list = result as? List<ApplicationInfo> ?: return@hookAfter
+                    if (list.any { info -> info.packageName == PackageNames.MODULE }) {
+                        result = list.filterNot { info -> info.packageName == PackageNames.MODULE }
+                    }
+                }
+            }
+
+            methods {
+                name = "getPackagesForUid"
+                parameters { it.size == 1 && it[0] == Int::class.javaPrimitiveType }
+            }.forEach {
+                it.hookAfter {
+                    @Suppress("UNCHECKED_CAST")
+                    val packages = result as? Array<String> ?: return@hookAfter
+                    if (packages.any { pkg -> pkg == PackageNames.MODULE }) {
+                        result = packages.filterNot { pkg -> pkg == PackageNames.MODULE }.toTypedArray()
                     }
                 }
             }

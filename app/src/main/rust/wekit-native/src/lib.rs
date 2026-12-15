@@ -44,9 +44,11 @@ fn native_error_string(env: *mut RawJNIEnv, result: Result<(), String>) -> jstri
 
 /// Install the native crash handler.
 ///
+/// Registered from `JNI_OnLoad`; no `Java_*` export, so `dlsym` cannot use the
+/// module package name as a fingerprint.
+///
 /// Java signature: `(Ljava/lang/String;)Z`
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_installNative(
+pub extern "C" fn crash_install_native(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     crash_log_dir: jstring,
@@ -63,8 +65,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_install
 /// Uninstall the native crash handler.
 ///
 /// Java signature: `()V`
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_uninstallNative(
+pub extern "C" fn crash_uninstall_native(
     _env: *mut RawJNIEnv,
     _thiz: jobject,
 ) {
@@ -74,8 +75,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_uninsta
 /// Trigger a deliberate test crash.
 ///
 /// Java signature: `(I)V`
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_triggerTestCrashNative(
+pub extern "C" fn crash_trigger_test_native(
     _env: *mut RawJNIEnv,
     _thiz: jobject,
     crash_type: jint,
@@ -86,8 +86,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_crash_NativeCrashHandler_trigger
 /// Convert a Markdown string to HTML.
 ///
 /// Java signature: `(Ljava/lang/String;)Ljava/lang/String;`
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Java_com_AARCNoa_zhiyou_features_items_chat_MarkdownRendering_convertMarkdownToHtmlNative(
+pub unsafe extern "C" fn markdown_convert_to_html_native(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     markdown_string: jstring,
@@ -106,8 +105,7 @@ pub unsafe extern "C" fn Java_com_AARCNoa_zhiyou_features_items_chat_MarkdownRen
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_anyToSilk(
+pub extern "C" fn audio_any_to_silk(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     any_path: jstring,
@@ -131,8 +129,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_anyToSilk(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_silkToPcm(
+pub extern "C" fn audio_silk_to_pcm(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     silk_path: jstring,
@@ -156,8 +153,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_silkToPcm(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_pcmToMp3(
+pub extern "C" fn audio_pcm_to_mp3(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     pcm_path: jstring,
@@ -178,8 +174,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_pcmToMp3(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_getDurationMs(
+pub extern "C" fn audio_get_duration_ms(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     path: jstring,
@@ -197,8 +192,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_AudioUtils_getDurationMs(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_TelegramStickerConverter_tgsToGifNative(
+pub extern "C" fn sticker_tgs_to_gif(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     input_path: jstring,
@@ -212,8 +206,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_TelegramStickerConverter_tgsToGi
     native_error_string(env, result)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_TelegramStickerConverter_webmToGifNative(
+pub extern "C" fn sticker_webm_to_gif(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     input_path: jstring,
@@ -232,8 +225,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_utils_TelegramStickerConverter_webmToG
 ///
 /// Java 签名: `NativeAntiDetection.nativeEnable(Ljava/lang/String;)Z`
 /// 入参是换行分隔的隐藏 token 列表（模块包名、APK 路径、数据目录…）。
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_features_items_system_NativeAntiDetection_nativeEnable(
+pub extern "C" fn anti_detection_enable(
     env: *mut RawJNIEnv,
     _thiz: jobject,
     tokens: jstring,
@@ -253,8 +245,7 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_features_items_system_NativeAntiDetect
 }
 
 /// 运行期关闭 native 反检测（不卸载 trampoline，只关总开关，效果等同未安装）。
-#[unsafe(no_mangle)]
-pub extern "C" fn Java_com_AARCNoa_zhiyou_features_items_system_NativeAntiDetection_nativeDisable(
+pub extern "C" fn anti_detection_disable(
     _env: *mut RawJNIEnv,
     _thiz: jobject,
 ) -> jboolean {
@@ -262,8 +253,96 @@ pub extern "C" fn Java_com_AARCNoa_zhiyou_features_items_system_NativeAntiDetect
     JNI_TRUE
 }
 
-/// Required JNI library entry point — returns the JNI version we target.
+/// Required JNI library entry point.
+///
+/// Registers the crash-handler natives instead of exporting
+/// `Java_com_AARCNoa_zhiyou_*` symbols, so `libwechatnormsg.so` cannot find the
+/// module by `dlsym`-ing its JNI name. Returns the JNI version we target even if
+/// registration fails: the rest of the library (audio/markdown/hooks) must keep
+/// loading.
 #[unsafe(no_mangle)]
-pub extern "C" fn JNI_OnLoad(_vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
+pub extern "C" fn JNI_OnLoad(vm: *mut JavaVM, _reserved: *mut c_void) -> jint {
+    unsafe {
+        let jvm = jni::JavaVM::from_raw(vm);
+        let result = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+            let mut failed = 0u32;
+
+            macro_rules! register_class {
+                ($class:literal, [$($name:literal, $sig:literal, $fun:path),* $(,)?]) => {{
+                    match env.find_class(jni::jni_str!($class)) {
+                        Ok(class) => {
+                            let methods = [
+                                $(jni::NativeMethod::from_raw_parts(
+                                    jni::jni_str!($name),
+                                    jni::jni_str!($sig),
+                                    $fun as *mut c_void,
+                                )),*
+                            ];
+                            match env.register_native_methods(class, &methods) {
+                                Ok(()) => crate::logi!("jni: {} registered", $class),
+                                Err(err) => {
+                                    crate::logw!("jni: {} registration failed: {:?}", $class, err);
+                                    failed += 1;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            crate::logw!("jni: {} class not found: {:?}", $class, err);
+                            failed += 1;
+                        }
+                    }
+                }};
+            }
+
+            register_class!(
+                "com/AARCNoa/zhiyou/utils/crash/NativeCrashHandler",
+                [
+                    "installNative", "(Ljava/lang/String;)Z", crash_install_native,
+                    "uninstallNative", "()V", crash_uninstall_native,
+                    "triggerTestCrashNative", "(I)V", crash_trigger_test_native,
+                ]
+            );
+            register_class!(
+                "com/AARCNoa/zhiyou/utils/AudioUtils",
+                [
+                    "anyToSilk", "(Ljava/lang/String;Ljava/lang/String;)Z", audio_any_to_silk,
+                    "silkToPcm", "(Ljava/lang/String;Ljava/lang/String;)Z", audio_silk_to_pcm,
+                    "pcmToMp3", "(Ljava/lang/String;Ljava/lang/String;)Z", audio_pcm_to_mp3,
+                    "getDurationMs", "(Ljava/lang/String;)J", audio_get_duration_ms,
+                ]
+            );
+            register_class!(
+                "com/AARCNoa/zhiyou/utils/TelegramStickerConverter",
+                [
+                    "tgsToGifNative", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    sticker_tgs_to_gif,
+                    "webmToGifNative", "(Ljava/lang/String;Ljava/lang/String;Z)Ljava/lang/String;",
+                    sticker_webm_to_gif,
+                ]
+            );
+            register_class!(
+                "com/AARCNoa/zhiyou/features/items/chat/MarkdownRendering",
+                [
+                    "convertMarkdownToHtmlNative", "(Ljava/lang/String;)Ljava/lang/String;",
+                    markdown_convert_to_html_native,
+                ]
+            );
+            register_class!(
+                "com/AARCNoa/zhiyou/features/items/system/NativeAntiDetection",
+                [
+                    "nativeEnable", "(Ljava/lang/String;)Z", anti_detection_enable,
+                    "nativeDisable", "()V", anti_detection_disable,
+                ]
+            );
+
+            if failed > 0 {
+                crate::logw!("jni: {} class(es) failed to register", failed);
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            crate::logw!("jni: register natives failed: {err:?}");
+        }
+    }
     JNI_VERSION_1_6
 }

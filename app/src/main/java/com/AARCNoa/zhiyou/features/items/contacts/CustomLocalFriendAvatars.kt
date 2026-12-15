@@ -425,6 +425,14 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         avatarMapCache = null
         clearBitmapCaches()
         boundAvatarViews.clear()
+        // BaseFeature.disable() 已经执行过 unhookAll()；不清掉这个标记，重新开启时
+        // ensureAvatarHooks() 会直接 return，头像 hook 就再也装不回来。
+        avatarHooksInstalled = false
+        // 对话归拢还在用共享头像链路时，把刚被摘掉的 hook 立即补回去。
+        if (folderAvatarActive) {
+            runCatching { ensureAvatarHooks() }
+                .onFailure { WeLogger.w(TAG, "re-install shared avatar hooks failed", it) }
+        }
         WeLogger.i(TAG, "CustomLocalFriendAvatars disabled, caches cleared")
     }
 

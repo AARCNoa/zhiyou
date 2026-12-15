@@ -71,10 +71,47 @@ object AiProfileStore {
      */
     private const val CACHE_SIZE = 4
 
+    /** 同一份坏档案最多留几份备份（按时间戳倒序）。 */
+    private const val CORRUPT_BACKUP_KEEP = 3
+
     private val cache = object : LinkedHashMap<String, AiProfile>(CACHE_SIZE, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, AiProfile>?): Boolean =
             size > CACHE_SIZE
     }
+
+    /**
+     * [cache] 的短锁：**只保护 map 本身，绝不覆盖任何 IO 或序列化**。
+     *
+     * 原来 `isAutoReplyOn` 与 `saveProfile` 共用对象监视器，结果是一份 250KB 档案在序列化 +
+     * 落盘 + 索引读改写的整段时间里，每条消息的自动回复判断都被堵住（消息落库线程卡在
+     * 写入路径上）。现在读侧只抢这把只做一次 map 查找的锁。
+     *
+     * 锁顺序固定为「对象监视器 → [cacheLock]」，反向路径不存在，不会死锁。
+     */
+    private val cacheLock = Any()
+
+    private fun cachedProfile(wxId: String): AiProfile? = synchronized(cacheLock) { cache[wxId] }
+
+    private fun cacheProfile(profile: AiProfile) {
+        synchronized(cacheLock) { cache[profile.wxId] = profile }
+    }
+
+    private fun evictProfile(wxId: String) {
+        synchronized(cacheLock) { cache.remove(wxId) }
+    }
+
+    /**
+     * `index.json` 的解析缓存。
+     *
+     * 每次写档案都要走一遍 `upsertIndexEntry` →「读整份索引 + 全量反序列化 + 排序 + 写回」，
+     * 初始化一个好友要落 20~30 次档案，300 条的索引就是这样被解析几十遍的。索引只由本对象
+     * 写（`saveIndex` / `rebuildIndex` 都会刷新这里），所以可以直接缓存整份对象。
+     *
+     * 代价：外部（换机拷贝、手工替换文件）改了 `index.json` 不会自动看见，
+     * 需要走一次 [invalidateIndexCache] 或重启 —— 与档案缓存的口径一致。
+     */
+    @Volatile
+    private var cachedIndex: AiProfileIndex? = null
 
     /**
      * 开着自动回复的会话集合，**只查内存**。
@@ -96,17 +133,48 @@ object AiProfileStore {
 
     @Synchronized
     fun readProfile(wxId: String): AiProfile? {
-        cache[wxId]?.let { return it }
+        cachedProfile(wxId)?.let { return it }
         val text = readText(profileFile(wxId)) ?: return null
         val profile = runCatching { json.decodeFromString<AiProfile>(text) }
             .getOrElse {
-                // 解析失败不能让调用方以为「没有档案」，否则会覆盖掉还能修好的数据。
-                log("profile 解析失败：$wxId：${it.javaClass.simpleName}: ${it.message}")
+                // 解析失败不能让调用方以为「没有档案」，否则会覆盖掉还能修好的数据 ——
+                // 但只留一句日志也不够：下一次 saveProfile 把这个文件整份替换掉，数据就真没了。
+                // 先把坏文件挪到 `*.corrupt-<时间戳>` 备份（只改名、不删除），再按「没有档案」返回。
+                val backup = quarantineCorrupt(wxId)
+                log(
+                    "profile 解析失败：$wxId：${it.javaClass.simpleName}: ${it.message}" +
+                        (backup?.let { " → 已备份到 ${it.fileName}" } ?: "（备份失败，原文件保留）"),
+                )
                 return null
             }
-        cache[wxId] = profile
+        cacheProfile(profile)
         return profile
     }
+
+    /**
+     * 把解析失败的档案挪到 `$wxId.json.corrupt-<时间戳>`，同名只保留最近 [CORRUPT_BACKUP_KEEP] 份。
+     *
+     * 为什么只改名不删除：坏档案多半是「旧版本写的 / 写到一半被杀 / 手工改过」，人工修一行就能救回来；
+     * 而调用方此刻已经把它当成「没有档案」，下一次整理会往原路径写出新档案 ——
+     * 不先挪走，用户数据就永久没了。
+     *
+     * 备份名不以 `.json` 结尾，[listProfileIds] 与 [rebuildIndex] 不会把它当成档案读回来。
+     *
+     * @return 备份文件的路径；文件不存在或改名失败时返回 null（原文件保持不动）。
+     */
+    @Synchronized
+    private fun quarantineCorrupt(wxId: String): Path? = runCatching {
+        val source = profileFile(wxId)
+        if (!source.exists()) return@runCatching null
+        val target = source.resolveSibling("$wxId.json.corrupt-${System.currentTimeMillis()}")
+        Files.move(source, target, StandardCopyOption.REPLACE_EXISTING)
+        profilesDir.toFile()
+            .listFiles { file -> file.name.startsWith("$wxId.json.corrupt-") }
+            ?.sortedByDescending { it.name }
+            ?.drop(CORRUPT_BACKUP_KEEP)
+            ?.forEach { stale -> runCatching { stale.delete() } }
+        target
+    }.getOrElse { null }
 
     /**
      * 该会话是否开着自动回复（且档案已就绪）。**正常只查内存；预热未完成时回落读一次档案。**
@@ -114,10 +182,13 @@ object AiProfileStore {
      * [cache] 命中时直接用档案里的值（最新）；未命中时查 [autoReplySet]，它只是索引里
      * `autoReply = true` 的那几条，启动后加载一次。消息落库的每条消息都会调它，
      * 所以预热完成后这里不碰文件。
+     *
+     * **不加 `@Synchronized`**：它和写路径共用监视器时，一份大档案的序列化 + 落盘会把
+     * 消息线程一起堵住。读侧只需要 [cacheLock]（map 查找）和两个 volatile 快照。
+     * 预热未完成时的 [readProfile] 回落仍会进监视器，但那只发生在启动前几十毫秒。
      */
-    @Synchronized
     fun isAutoReplyOn(wxId: String): Boolean {
-        cache[wxId]?.let { return it.isReady && it.autoReply }
+        cachedProfile(wxId)?.let { return it.isReady && it.autoReply }
         // 预热还没完成：这条消息按旧路径读一次档案。反过来（先返回 false）会把
         // 升级后、预热完成前的消息整段漏掉。
         if (!autoReplyReady) return readProfile(wxId)?.let { it.isReady && it.autoReply } == true
@@ -173,7 +244,7 @@ object AiProfileStore {
         }
         if (!writeAtomic(profileFile(profile.wxId), text)) return false
         val wasOn = autoReplySet?.contains(profile.wxId) == true
-        cache[profile.wxId] = profile
+        cacheProfile(profile)
         upsertIndexEntry(profile.toSummary())
         // 与索引同步：开关是在设置页改的，改完下一条消息就要生效。
         autoReplySet = autoReplySet?.let { set ->
@@ -205,7 +276,7 @@ object AiProfileStore {
     @Synchronized
     fun deleteProfile(wxId: String): Boolean {
         val wasOn = autoReplySet?.contains(wxId) == true
-        cache.remove(wxId)
+        evictProfile(wxId)
         autoReplySet = autoReplySet?.minus(wxId)
         val removed = delete(profileFile(wxId))
         removeIndexEntry(wxId)
@@ -228,7 +299,8 @@ object AiProfileStore {
     // ── 索引 ────────────────────────────────────────────────────────────────
 
     fun loadIndex(): AiProfileIndex {
-        val text = readText(indexFile) ?: return AiProfileIndex()
+        cachedIndex?.let { return it }
+        val text = readText(indexFile) ?: return AiProfileIndex().also { cachedIndex = it }
         val index = runCatching { json.decodeFromString<AiProfileIndex>(text) }
             .getOrElse {
                 log("index 解析失败，将从档案目录重建：${it.javaClass.simpleName}")
@@ -240,7 +312,13 @@ object AiProfileStore {
             log("index 版本 ${index.version} -> ${AiProfileIndex.CURRENT_VERSION}，重建索引")
             return rebuildIndex()
         }
+        cachedIndex = index
         return index
+    }
+
+    /** 外部替换过 `index.json`（换机拷贝 / 手工恢复）后调用，让下一次 [loadIndex] 重新读盘。 */
+    fun invalidateIndexCache() {
+        cachedIndex = null
     }
 
     /**
@@ -254,6 +332,7 @@ object AiProfileStore {
             .sortedWith(compareBy({ it.pyInitial.ifBlank { AiLetterIndex.OTHER } }, { it.sortKey }))
         val index = AiProfileIndex(profiles = summaries)
         saveIndex(index)
+        cachedIndex = index
         // 索引是开关集合的来源，重建后直接用它刷新，不必等下一次预热。
         autoReplySet = summaries.asSequence()
             .filter { it.state == AiProfileState.READY && it.autoReply }
@@ -268,7 +347,10 @@ object AiProfileStore {
             log("index 序列化失败：${it.javaClass.simpleName}")
             return false
         }
-        return writeAtomic(indexFile, text)
+        val written = writeAtomic(indexFile, text)
+        // 写成功才更新缓存；写失败时保持旧对象，下一次 loadIndex 仍会读盘重试。
+        if (written) cachedIndex = index
+        return written
     }
 
     @Synchronized

@@ -37,7 +37,14 @@ object TargetProcesses {
 
     val isInMain get() = currentType == PROC_MAIN
 
-    val currentName by lazy {
+    /**
+     * 本进程名。
+     *
+     * PUBLICATION 而不是默认的 SYNCHRONIZED：`isInMain` 在委托访问、功能开关、hook 入口
+     * 都会被读到，SYNCHRONIZED 等于每次判断都进一次 monitor。初始化体只是读一次
+     * /proc/self/cmdline，重复执行结果相同，可以安全地并发初始化。
+     */
+    val currentName by lazy(LazyThreadSafetyMode.PUBLICATION) {
         // /proc/self/cmdline 读的是本进程自己的命令行，任何系统版本都可读，
         // 也不会像 runningAppProcesses 那样在受限机型上返回 null。
         // 这一条很关键：取不到名字时旧实现回落 "unknown"，而 "unknown" 不含冒号，
@@ -61,48 +68,63 @@ object TargetProcesses {
             }.onFailure { WeLogger.e("TargetProcesses", "failed to get current process name", it) }
             retry++
         } while (retry < 3)
-        WeLogger.w("TargetProcesses", "无法确定进程名，按主进程处理（可能会多加载功能）")
-        "unknown"
+        // 回落值必须**带冒号**：`currentType` 按 `:` 判断，只有一个字段就当成主进程。
+        // 旧回落值 "unknown" 没有冒号，于是「读不到进程名」→ PROC_MAIN → 被误判成主进程的
+        // push / appbrand 进程会加载全部功能（push 内存翻三倍）。这里给一个明确不可能被
+        // 认成主进程的哨兵：尾段 "unknown" 不命中任何表项 → PROC_OTHERS（只加载白名单）。
+        WeLogger.w("TargetProcesses", "无法确定进程名，按其它进程处理（只加载白名单功能）")
+        "unknown:unknown"
     }
 
-    val currentType by lazy {
-        val name = currentName
-        val parts = name.split(":")
+    /**
+     * 进程名尾段 → 进程位（精确匹配）。
+     *
+     * 表驱动而不是 `when` 链：新增一种微信进程只在这里加一行，不必再同步改一个分支；
+     * 读代码时也不必顺着 27 个分支从头找到尾。
+     */
+    private val EXACT_TAILS: Map<String, Int> = mapOf(
+        "push" to PROC_PUSH,
+        "sandbox" to PROC_SANDBOX,
+        "exdevice" to PROC_EXDEVICE,
+        "support" to PROC_SUPPORT,
+        "cuploader" to PROC_CUPLOADER,
+        "patch" to PROC_PATCH,
+        "fallback" to PROC_FALLBACK,
+        "dexopt" to PROC_DEXOPT,
+        "recovery" to PROC_RECOVERY,
+        "nospace" to PROC_NOSPACE,
+        "jectl" to PROC_JECTL,
+        "opengl_detector" to PROC_OPENGL_DETECTOR,
+        "rubbishbin" to PROC_RUBBISHBIN,
+        "res_can_worker" to PROC_RES_CAN_WORKER,
+        "extmig" to PROC_EXTMIG,
+        "TMAssistantDownloadSDKService" to PROC_TMASSISTANT,
+        "switch" to PROC_SWITCH,
+        "hld" to PROC_HLD,
+        "playcore_missing_splits_activity" to PROC_PLAYCORE,
+        "hldfl" to PROC_HLDFL,
+        "magic_emoji" to PROC_MAGIC_EMOJI,
+    )
 
+    /** 带序号后缀的进程（`appbrand0`、`tools2`…）；按顺序取第一个命中的前缀。 */
+    private val PREFIX_TAILS: List<Pair<String, Int>> = listOf(
+        "appbrand" to PROC_APPBRAND,
+        "tools" to PROC_TOOLS,
+        "hotpot" to PROC_HOTPOT,
+        "isolated_process" to PROC_ISOLATED,
+        "backtrace" to PROC_BACKTRACE,
+    )
+
+    /** 进程类型位；同样用 PUBLICATION：纯计算，重复初始化无副作用。 */
+    val currentType by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val parts = currentName.split(":")
         if (parts.size == 1) {
             PROC_MAIN
         } else {
-            when (val tail = parts.last()) {
-                "push" -> PROC_PUSH
-                "sandbox" -> PROC_SANDBOX
-                "exdevice" -> PROC_EXDEVICE
-                "support" -> PROC_SUPPORT
-                "cuploader" -> PROC_CUPLOADER
-                "patch" -> PROC_PATCH
-                "fallback" -> PROC_FALLBACK
-                "dexopt" -> PROC_DEXOPT
-                "recovery" -> PROC_RECOVERY
-                "nospace" -> PROC_NOSPACE
-                "jectl" -> PROC_JECTL
-                "opengl_detector" -> PROC_OPENGL_DETECTOR
-                "rubbishbin" -> PROC_RUBBISHBIN
-                "res_can_worker" -> PROC_RES_CAN_WORKER
-                "extmig" -> PROC_EXTMIG
-                "TMAssistantDownloadSDKService" -> PROC_TMASSISTANT
-                "switch" -> PROC_SWITCH
-                "hld" -> PROC_HLD
-                "playcore_missing_splits_activity" -> PROC_PLAYCORE
-                "hldfl" -> PROC_HLDFL
-                "magic_emoji" -> PROC_MAGIC_EMOJI
-                else -> when {
-                    tail.startsWith("appbrand") -> PROC_APPBRAND
-                    tail.startsWith("tools") -> PROC_TOOLS
-                    tail.startsWith("hotpot") -> PROC_HOTPOT
-                    tail.startsWith("isolated_process") -> PROC_ISOLATED
-                    tail.startsWith("backtrace") -> PROC_BACKTRACE
-                    else -> PROC_OTHERS
-                }
-            }
+            val tail = parts.last()
+            EXACT_TAILS[tail]
+                ?: PREFIX_TAILS.firstOrNull { tail.startsWith(it.first) }?.second
+                ?: PROC_OTHERS
         }
     }
 }

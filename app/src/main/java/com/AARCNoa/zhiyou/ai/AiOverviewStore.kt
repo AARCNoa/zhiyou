@@ -139,9 +139,9 @@ object AiOverviewStore {
         at: Long = System.currentTimeMillis(),
     ): Boolean {
         if (wxId.isBlank()) return false
-        val cleanTitle = title.trim().take(TITLE_MAX)
+        val cleanTitle = title.trim().take(AiTools.EVENT_TITLE_MAX)
         if (cleanTitle.isEmpty()) return false
-        val cleanDetail = detail.trim().take(DETAIL_MAX)
+        val cleanDetail = detail.trim().take(AiTools.EVENT_DETAIL_MAX)
 
         val current = load()
         val events = current.friends.firstOrNull { it.wxId == wxId }?.events.orEmpty()
@@ -226,8 +226,9 @@ object AiOverviewStore {
 
     private fun log(message: String) = storeLog(TAG, message)
 
-    private const val TITLE_MAX = 40
-    private const val DETAIL_MAX = 200
+    // 事件字数上限直接用 AiTools 里下发给模型的那两个常量：提示词说「40 字以内」，
+    // 落盘也按 40 裁 —— 两处各写一份时，一边改了另一边不会跟着改（模型写得下、这里却截掉）。
+    // TITLE_MAX / DETAIL_MAX 是标签/合并档位的另一套（20 / 200），不要混用。
 }
 
 /**

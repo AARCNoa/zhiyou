@@ -1718,6 +1718,14 @@ private fun TagValueDialog(
 
 // ── 记忆 ────────────────────────────────────────────────────────────────────
 
+/**
+ * 记忆列表一次组合多少条。
+ *
+ * 80 条足够填满一屏多一点；「显示更多」每次再放一页。取 80 而不是 50：
+ * 让常看的一屏里不会出现折叠按钮，只有真正翻历史的人才多点一次。
+ */
+private const val MEMORY_PAGE_SIZE = 80
+
 @Composable
 private fun MemoryList(profile: AiProfile) {
     if (profile.memories.isEmpty()) {
@@ -1733,14 +1741,34 @@ private fun MemoryList(profile: AiProfile) {
     // 序号按时间正序算（#1 是最早的事件），列表按最新在上展示：把整份倒过来即可，
     // 不必为「排序」和「取序号」各排一遍序。
     val rows = remember(profile.memories) { AiMemoryIndex.numbered(profile.memories).asReversed() }
+    // 记忆上限 500 条（AiProfileLimits），而这里的父容器是 `verticalScroll` 的 Column ——
+    // Column 不做虚拟化，500 行会在打开这一页时一次性全部组合 + 测量（每行 4 个节点 ≈ 2000 个）。
+    // 先只组合最近的一页，需要时再往下放一页：翻到底的人很少，代价从「必付」变成「按需」。
+    var visible by remember(profile.memories) { mutableIntStateOf(MEMORY_PAGE_SIZE) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        rows.forEach { (number, memory) ->
+        rows.take(visible).forEach { (number, memory) ->
             MemoryRow(
                 memory = memory,
                 number = number,
                 expanded = expanded == memory.id,
                 onClick = { expanded = if (expanded == memory.id) null else memory.id },
             )
+        }
+        if (rows.size > visible) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { visible += MEMORY_PAGE_SIZE }
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "显示更多（还有 ${rows.size - visible} 条）",
+                    fontSize = 13.sp,
+                    color = WxPalette.Primary,
+                )
+            }
         }
     }
 }
