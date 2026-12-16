@@ -16,6 +16,7 @@ import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.hookBeforeDirectly
+import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import com.tencent.mm.pluginsdk.ui.chat.ChatFooter
 import de.robv.android.xposed.XC_MethodHook
 import dev.ujhhgtg.reflekt.reflekt
@@ -329,9 +330,12 @@ object AiSuggestGesture : ApiFeature() {
         false
     }
 
-    /** 只认单聊的 wxid：群聊（@chatroom）与公众号（gh_）都没有档案可以查。 */
+    /**
+     * 单聊会话 id：排除群聊与公众号即可，不能要求 `wxid_` 前缀。
+     * 老微信号的 username 可能是 `c-xxxxx` 这类非 `wxid_` 形式，仍然可以建档并开启智能建议。
+     */
     private fun isDirectChat(value: String): Boolean =
-        value.startsWith("wxid_") && !value.endsWith("@chatroom")
+        value.isNotBlank() && !value.isGroupChatWxId && !value.startsWith("gh_")
 
     // ── 页面结构 ────────────────────────────────────────────────────────────
 

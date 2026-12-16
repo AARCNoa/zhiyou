@@ -1,6 +1,7 @@
 package com.AARCNoa.zhiyou.features.items.chat
 
 import android.app.Activity
+import android.content.Context
 import android.media.MediaPlayer
 import android.view.View
 import androidx.compose.foundation.background
@@ -49,15 +50,18 @@ import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.getTopMostActivity
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.coerceToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.nio.file.Path
+import java.util.UUID
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.decodeFromByteArray
 import kotlinx.serialization.protobuf.ProtoBuf
 import kotlin.math.min
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.io.path.absolutePathString
-import kotlin.io.path.div
-import kotlin.io.path.exists
 
 @Feature(name = "转发收藏语音", categories = ["聊天"], description = "在聊天菜单的「收藏」中允许转发语音")
 object ForwardFavoriteVoices : SwitchFeature() {
@@ -80,34 +84,34 @@ object ForwardFavoriteVoices : SwitchFeature() {
                 val favInfo = ProtoBuf.decodeFromByteArray<FavInfoProto>(bytes)
                 val voiceInfo = favInfo.voiceInfo
 
-                var voiceFilePath = voiceInfo.filePath
-
-                if (voiceFilePath == null) {
-                    val baseStorageDir = RuntimeConfig.userDataDir
-                    val cacheName = voiceInfo.fileCacheName
-                    val bucketId = cacheName.hashCode() and 0xFF
-
-                    voiceFilePath = (baseStorageDir / "favorite" / bucketId.toString() / "$cacheName.${voiceInfo.fileCacheType}").absolutePathString()
-                }
-
                 val ctx = thisObject as Activity
+                val voiceFile = resolveFavoriteVoiceFile(voiceInfo, RuntimeConfig.userDataDir)
+                val fallbackDurationMs = voiceInfo.duration.toLong().takeIf { it in 100L..600_000L } ?: 0L
 
                 showComposeDialog(ctx) {
                     val player = remember { MediaPlayer() }
                     var isPlaying by remember { mutableStateOf(false) }
                     var currentPositionMs by remember { mutableLongStateOf(0L) }
-                    val totalDurationMs = remember { AudioUtils.getDurationMs(voiceFilePath).coerceAtLeast(0L) }
+                    val totalDurationMs = remember {
+                        voiceFile?.let { runCatching { AudioUtils.getDurationMs(it.absolutePath) }.getOrDefault(0L) }
+                            ?.takeIf { it > 0L } ?: fallbackDurationMs
+                    }
                     var prepared by remember { mutableStateOf(false) }
                     var prepareError by remember { mutableStateOf<String?>(null) }
+                    val previewTemps = remember { mutableListOf<File>() }
 
                     LaunchedEffect(Unit) {
-                        val voiceFile = voiceFilePath.toPath()
-                        if (!voiceFile.exists()) {
+                        val source = voiceFile
+                        if (source == null || !source.isFile || source.length() <= 0L) {
                             prepareError = "语音未缓存，请先在收藏中播放一次"
                             return@LaunchedEffect
                         }
                         runCatching {
-                            player.setDataSource(voiceFilePath)
+                            // 微信收藏缓存是 SILK 格式，Android MediaPlayer 直接 prepare 会报
+                            // "Prepare failed.: status=0x1"；试听前先转成 MP3。
+                            val playable = withContext(Dispatchers.IO) { preparePlayableFavoriteVoice(ctx, source) }
+                            if (playable.absolutePath != source.absolutePath) previewTemps += playable
+                            player.setDataSource(playable.absolutePath)
                             player.prepare()
                             player.setOnCompletionListener {
                                 isPlaying = false
@@ -122,6 +126,7 @@ object ForwardFavoriteVoices : SwitchFeature() {
                     DisposableEffect(Unit) {
                         onDispose {
                             runCatching { player.release() }
+                            previewTemps.forEach { it.delete() }
                         }
                     }
 
@@ -170,8 +175,8 @@ object ForwardFavoriteVoices : SwitchFeature() {
                         },
                         confirmButton = {
                             Button({
-                                val voiceFile = voiceFilePath.toPath()
-                                if (!voiceFile.exists()) {
+                                val source = voiceFile
+                                if (source == null || !source.isFile || source.length() <= 0L) {
                                     showToast(ctx, "语音未缓存，请先在收藏中播放一次")
                                     return@Button
                                 }
@@ -180,7 +185,24 @@ object ForwardFavoriteVoices : SwitchFeature() {
                                 } else {
                                     totalDurationMs.coerceToInt()
                                 }
-                                WeMessageApi.sendVoice(WeCurrentConversationApi.value, voiceFilePath, durationMs)
+                                var temp: File? = null
+                                val sendFile = runCatching {
+                                    if (isDirectWechatVoice(source)) source else {
+                                        prepareSilkForSend(ctx, source).also { temp = it }
+                                    }
+                                }.getOrNull()
+                                if (sendFile == null) {
+                                    showToast(ctx, "语音格式转换失败")
+                                    return@Button
+                                }
+                                val sent = runCatching {
+                                    WeMessageApi.sendVoice(WeCurrentConversationApi.value, sendFile.absolutePath, durationMs)
+                                }.getOrDefault(false)
+                                temp?.delete()
+                                if (!sent) {
+                                    showToast(ctx, "语音发送失败")
+                                    return@Button
+                                }
                                 showToast(ctx, "已发送")
                                 onDismiss()
                                 getTopMostActivity()?.finish()
@@ -276,4 +298,106 @@ private fun formatDuration(ms: Long): String {
     return "%d:%02d".format(minutes, seconds)
 }
 
-private fun String.toPath() = java.io.File(this).toPath()
+private val FAVORITE_VOICE_EXTENSIONS = setOf("silk", "amr", "opus", "mp3", "m4a", "aac", "wav", "ogg")
+
+private fun headerContainsMagic(file: File, magic: String): Boolean {
+    val bytes = ByteArray(32)
+    val n = runCatching { FileInputStream(file).use { it.read(bytes) } }.getOrDefault(0)
+    if (n <= 0) return false
+    val text = String(bytes, 0, n, Charsets.ISO_8859_1)
+    return text.startsWith(magic) || (text.length > 1 && text.substring(1).startsWith(magic))
+}
+
+private fun isSilkFile(file: File): Boolean = headerContainsMagic(file, "#!SILK_V3")
+
+private fun isAmrFile(file: File): Boolean = headerContainsMagic(file, "#!AMR")
+
+private fun isDirectWechatVoice(file: File): Boolean {
+    val ext = file.extension.lowercase()
+    return ext == "silk" || ext == "amr" || isSilkFile(file) || isAmrFile(file)
+}
+
+/**
+ * 收藏项的 filePath 可能是旧路径/相对路径，也可能与本地缓存实际落盘位置不一致；
+ * 按「原路径 → 缓存桶精确路径 → 缓存桶扫描」依次解析，避免播放缓存已生成却仍提示未缓存。
+ */
+private fun resolveFavoriteVoiceFile(
+    voiceInfo: FavInfoProto.VoiceInfoProto,
+    baseStorageDir: Path,
+): File? {
+    val rawPath = voiceInfo.filePath?.trim().orEmpty()
+    if (rawPath.isNotEmpty()) {
+        val raw = File(rawPath)
+        val candidates = buildList {
+            if (raw.isAbsolute) {
+                add(raw)
+            } else {
+                add(baseStorageDir.resolve(rawPath).toFile())
+                baseStorageDir.parent?.parent?.let { add(it.resolve(rawPath).toFile()) }
+            }
+        }
+        candidates.firstOrNull { it.isFile && it.length() > 0L }?.let { return it }
+    }
+
+    val cacheName = voiceInfo.fileCacheName.trim().ifEmpty {
+        rawPath.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+    }
+    if (cacheName.isEmpty()) return null
+
+    val favoriteDir = baseStorageDir.resolve("favorite").toFile()
+    if (!favoriteDir.isDirectory) return null
+    val preferredExt = voiceInfo.fileCacheType.trim().trimStart('.')
+    val bucketDir = File(favoriteDir, (cacheName.hashCode() and 0xFF).toString())
+    findFavoriteVoiceInDir(bucketDir, cacheName, preferredExt)?.let { return it }
+
+    // 兼容不同版本可能使用过的桶算法：在 favorite 下的数字桶目录里按缓存名再找一次。
+    return favoriteDir.listFiles()?.asSequence()
+        ?.filter { it.isDirectory && it != bucketDir && it.name.all(Char::isDigit) }
+        ?.mapNotNull { findFavoriteVoiceInDir(it, cacheName, preferredExt) }
+        ?.firstOrNull()
+}
+
+private fun findFavoriteVoiceInDir(dir: File, cacheName: String, preferredExt: String): File? {
+    if (!dir.isDirectory) return null
+    val matches = dir.listFiles()?.filter { file ->
+        file.isFile && file.length() > 0L && (
+            file.name == cacheName ||
+                (file.name.startsWith("$cacheName.") && file.extension.lowercase() in FAVORITE_VOICE_EXTENSIONS)
+            )
+    } ?: return null
+    return matches.sortedWith(
+        compareByDescending<File> { preferredExt.isNotEmpty() && it.extension.equals(preferredExt, true) }
+            .thenByDescending { it.extension.equals("silk", true) }
+            .thenByDescending { it.lastModified() }
+    ).firstOrNull()
+}
+
+private fun preparePlayableFavoriteVoice(context: Context, source: File): File {
+    if (!isSilkFile(source)) return source
+    val dir = File(context.cacheDir, "favorite-voice").apply { mkdirs() }
+    val id = UUID.randomUUID().toString()
+    val pcm = File(dir, "$id.pcm")
+    val mp3 = File(dir, "$id.mp3")
+    try {
+        if (!AudioUtils.silkToPcm(source.absolutePath, pcm.absolutePath) || pcm.length() <= 0L) {
+            error("语音解码失败")
+        }
+        if (!AudioUtils.pcmToMp3(pcm.absolutePath, mp3.absolutePath) || !mp3.isFile || mp3.length() <= 0L) {
+            mp3.delete()
+            error("语音转码失败")
+        }
+        return mp3
+    } finally {
+        pcm.delete()
+    }
+}
+
+private fun prepareSilkForSend(context: Context, source: File): File {
+    val dir = File(context.cacheDir, "favorite-voice").apply { mkdirs() }
+    val out = File(dir, "send-${UUID.randomUUID()}.silk")
+    if (!AudioUtils.anyToSilk(source.absolutePath, out.absolutePath) || !out.isFile || out.length() <= 0L) {
+        out.delete()
+        error("语音转码失败")
+    }
+    return out
+}

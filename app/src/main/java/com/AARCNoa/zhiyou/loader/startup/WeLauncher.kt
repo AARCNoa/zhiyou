@@ -86,17 +86,32 @@ object WeLauncher {
                 context.getSharedPreferences("${PackageNames.WECHAT}_preferences", Context.MODE_PRIVATE)
             RuntimeConfig.mmPrefs = prefs
 
-            // 只在参数命中模块自己的 string ID 时才接管：这条 hook 是全局的，原写法把微信
-            // 每一次取字符串都变成一次 Xposed 桥反射（invokeOriginalMethod），而模块自己的
-            // string 只有 `R$string` 里那两条（其余 UI 文案都是字面量）。宿主 ID 现在走原生
-            // 直调；非模块 ID 的异常也不再被吞成 "null"（那会把微信自身的资源缺陷藏起来）。
-            // 反射取不到 ID 时退回「全部接管」，保持原来的兜底语义。
+            // 模块 Compose（含 androidx.compose.ui 等依赖自带资源）的
+            // AndroidComposeViewAccessibilityDelegateCompat 会通过宿主的 Resources.getString()
+            // 读取模块内置字符串（例如 Compose UI 的 R.string.tab = 0x7f110ce0）。
+            // 宿主 Resources 没有这些 ID 会抛 Resources$NotFoundException；Android 17 的
+            // AccessibilityInteractionController 预取节点时直接让整个微信进程崩溃。
+            //
+            // 不要按模块自己的 R$string 白名单过滤：依赖库的 R.string.* 不在该集合里（且 R8 还会
+            // 改名/裁剪 R$string）。这里对第一次见到的 ID 走原方法：宿主资源成功就记住该 ID，
+            // 后续不再走 Xposed 反射；失败就记住为缺失并返回 "null"（与 1.3 的兜底一致）。
             Resources::class.java.getDeclaredMethod("getString", int).hookBeforeDirectly {
                 val id = args?.getOrNull(0) as? Int ?: return@hookBeforeDirectly
-                if (moduleStringIds.isNotEmpty() && id !in moduleStringIds) return@hookBeforeDirectly
-                result = runCatching { invokeOriginal() }.getOrNull() ?: "null"
+                if (id in resolvedHostStringIds) return@hookBeforeDirectly
+                if (id in missingStringIds) {
+                    result = "null"
+                    return@hookBeforeDirectly
+                }
+                val original = runCatching { invokeOriginal() }
+                if (original.isSuccess) {
+                    resolvedHostStringIds += id
+                    result = original.getOrNull()
+                } else {
+                    missingStringIds += id
+                    result = "null"
+                }
             }
-            WeLogger.d(TAG, "resources guard: ${moduleStringIds.size} module string id(s)")
+            WeLogger.d(TAG, "resources guard installed (fallback for module-only string ids)")
         }
 
         runCatching {
@@ -107,23 +122,11 @@ object WeLauncher {
 
     private const val TAG = "WeLauncher"
 
-    /**
-     * 模块自己的 string 资源 ID（`R$string` 的全部静态 int 字段）。
-     *
-     * 取不到时返回空集，调用方据此退回「全部接管」的旧行为——宁可多付桥调用，
-     * 也不让缺 ID 的兜底静默消失。
-     */
-    private val moduleStringIds: Set<Int> by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        runCatching {
-            val rString = Class.forName(
-                "com.AARCNoa.zhiyou.R\$string",
-                false,
-                WeLauncher::class.java.classLoader,
-            )
-            rString.declaredFields
-                .filter { java.lang.reflect.Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType }
-                .map { it.getInt(null) }
-                .toSet()
-        }.getOrDefault(emptySet())
-    }
+    /** 已确认宿主 Resources 能解析的 string ID：后续直接放行，不再走桥反射。 */
+    private val resolvedHostStringIds: MutableSet<Int> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** 宿主 Resources 解析失败的 string ID（模块依赖库资源等）：直接回退 "null"。 */
+    private val missingStringIds: MutableSet<Int> =
+        java.util.concurrent.ConcurrentHashMap.newKeySet()
 }
