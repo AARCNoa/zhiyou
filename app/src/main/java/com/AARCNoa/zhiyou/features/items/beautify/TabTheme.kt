@@ -91,23 +91,37 @@ import kotlin.io.path.writeText
 object TabTheme : ClickableFeature() {
 
     private const val TAG = "TabTheme"
-    private const val OVERLAY_TAG_PREFIX = "tab_theme_"
-
-    /** Tab 索引 -> 背景 ImageView（挂在各 Tab 页容器里）。 */
-    private val bgImages = HashMap<Int, ImageView>()
-
-    /** 已被我们抠成透明的标题栏 View（含其直接子 View），用于持续拦截微信的重设。 */
-    private val transparentBars = java.util.IdentityHashMap<View, Boolean>()
-
-    @Volatile
-    private var barGuardInstalled = false
 
     private val themesDir by lazy { (KnownPaths.moduleData / "tab_themes").createDirsSafe() }
     private val currentThemeDir by lazy { (themesDir / "current").createDirsSafe() }
 
-    private var tabThemeEnabled by prefOption("tab_theme_enabled", false)
     private var opacity by prefOption("tab_theme_opacity", 0.15f)
     private var transparentStatusBar by prefOption("tab_theme_transparent_status_bar", true)
+
+    /** 本进程内是否有 Tab 壁纸需要铺（功能开关已开启且至少一张图存在），供 ThemeStore 做 O(1) 判定。 */
+    @Volatile internal var activeInProcess: Boolean = false
+        private set
+
+    /** Tab 壁纸透明度（0..255）。 */
+    internal fun effectiveAlpha(): Int = (opacity.coerceIn(0f, 1f) * 255).toInt().coerceIn(0, 255)
+
+    /** 某个 Tab 的自定义壁纸文件；文件不存在时返回 null。外层功能开关直接决定本功能是否生效。 */
+    internal fun wallpaperFileFor(index: Int): Path? =
+        getTabBackgroundFile(index).takeIf { it.exists() }
+
+    internal fun applyStatusBarIfNeeded(activity: Activity) {
+        if (transparentStatusBar) applyImmersiveStatusBar(activity)
+    }
+
+    internal fun refreshActiveState() {
+        activeInProcess = (0..3).any { hasTabBackground(it) }
+    }
+
+    /** 配置/图片变化后交给 ThemeStore 的页面背景引擎统一重铺，不再自己挂浮层。 */
+    internal fun onChanged() {
+        refreshActiveState()
+        ThemeStore.onTabThemeChanged()
+    }
 
     @Serializable
     data class TabThemeConfig(
@@ -145,216 +159,17 @@ object TabTheme : ClickableFeature() {
     }
 
     override fun onEnable() {
-        WeLogger.i(TAG, "onEnable: tabThemeEnabled=" + tabThemeEnabled)
-        if (!tabThemeEnabled) return
-        applyTheme()
-    }
-
-    /**
-     * 把标题栏（ActionBar 及其内部容器）的底色设成透明，露出下面 Tab 页里的背景图。
-     * Tab 页容器实测是全屏 1080x2400，背景其实已经铺满；只是被标题栏这块不透明底色盖住。
-     * 抠掉底色后，标题文字与图标仍在自己那一层，背景就能透上来。
-     */
-    private val loggedBarClasses = HashSet<String>()
-
-    private fun makeTopBarsTransparent(root: ViewGroup, depth: Int = 0) {
-        if (depth > 12) return
-        for (i in 0 until root.childCount) {
-            val child = root.getChildAt(i)
-            val cn = child.javaClass.name
-            val looksLikeBar = cn.contains("ActionBar") || cn.contains("Toolbar") ||
-                cn.endsWith("MMActionBar") || cn.contains("TitleBar")
-            if (looksLikeBar) {
-                runCatching { child.background = null }
-                transparentBars[child] = true
-                if (child is ViewGroup) {
-                    for (j in 0 until child.childCount) {
-                        val sub = child.getChildAt(j)
-                        runCatching { sub.background = null }
-                        transparentBars[sub] = true
-                    }
-                }
-                // 只在首次发现时打日志，避免每次重抠都刷屏
-                if (!loggedBarClasses.contains(cn)) {
-                    loggedBarClasses.add(cn)
-                    WeLogger.i(TAG, "title bar made transparent: " + cn)
-                }
-            }
-            if (child is ViewGroup) makeTopBarsTransparent(child, depth + 1)
+        refreshActiveState()
+        if (activeInProcess) {
+            ThemeStore.ensureWallpaperEngine()
+            ThemeStore.onTabThemeChanged()
         }
     }
 
-    /**
-     * 持续拦截微信对标题栏的底色重设。
-     *
-     * 微信在界面恢复时会重新给 ActionBar 设白底，光抠一次只能维持到下一次恢复。
-     * 这里按「我们抠过的 View」精确匹配（IdentityHashMap），直接吞掉 setBackground* 调用，
-     * 其它 View 一次哈希查询就放行，开销可忽略。
-     */
-    private fun installBarBackgroundGuard() {
-        if (barGuardInstalled) return
-        barGuardInstalled = true
-        for (setterName in arrayOf(
-            "setBackgroundColor",
-            "setBackground",
-            "setBackgroundDrawable",
-            "setBackgroundResource",
-        )) {
-            runCatching {
-                View::class.java.reflekt()
-                    .firstMethodOrNull { name = setterName; parameterCount = 1 }
-                    ?.hookBefore {
-                        val v = thisObject as? View ?: return@hookBefore
-                        if (transparentBars[v] == true) {
-                            result = null
-                        }
-                    }
-                WeLogger.d(TAG, "bar bg guard installed: " + setterName)
-            }.onFailure {
-                WeLogger.w(TAG, "install guard " + setterName + " failed: " + (it.message ?: ""))
-            }
-        }
-    }
-
-    private fun applyTheme() {
-        WeLogger.d(TAG, "applyTheme: installing LauncherUI doOnCreate hook")
-        WeMainActivityBeautifyApi.methodDoOnCreate.hookAfter {
-            try {
-                val activity = thisObject.reflekt()
-                    .firstField { type = "com.tencent.mm.ui.MMFragmentActivity" }
-                    .get()!! as Activity
-                val viewPager = thisObject.reflekt()
-                    .firstField { name = "mViewPager" }
-                    .get()!! as ViewGroup
-                val tabsAdapter = thisObject.reflekt()
-                    .firstField { name = "mTabsAdapter" }
-                    .get()!!
-                WeLogger.i(TAG, "doOnCreate fired: " + activity.javaClass.name)
-
-                if (transparentStatusBar) applyImmersiveStatusBar(activity)
-
-                val decor = activity.window?.decorView as? ViewGroup ?: return@hookAfter
-                val hostName = activity.javaClass.name
-
-                runCatching { makeTopBarsTransparent(decor) }
-                installBarBackgroundGuard()
-
-                // 微信在恢复界面时会重建/重设标题栏，这里每次宿主回到前台都重新抠一遍，
-                // 配合上面的 setBackground* 拦截，保证「进出聊天页/通讯录/下拉小程序」之后不再变白。
-                runCatching {
-                    Activity::class.java.reflekt()
-                        .firstMethodOrNull { name = "onResume"; parameterCount = 0 }
-                        ?.hookAfter {
-                            val a = thisObject as? Activity ?: return@hookAfter
-                            if (a.javaClass.name != hostName) return@hookAfter
-                            val root = a.window?.decorView as? ViewGroup ?: return@hookAfter
-                            runCatching { makeTopBarsTransparent(root) }
-                        }
-                    WeLogger.d(TAG, "title bar refresh hook installed")
-                }.onFailure {
-                    WeLogger.w(TAG, "hook onResume for bar refresh failed: " + (it.message ?: ""))
-                }
-
-                bgImages.clear()
-
-                fun decoratePage(page: View, pos: Int) {
-                    val group = page as? ViewGroup ?: return
-                    val tagName = OVERLAY_TAG_PREFIX + "bg"
-                    val file = getTabBackgroundFile(pos)
-                    val existing = group.findViewWithTag<ImageView>(tagName)
-                    if (!file.exists()) {
-                        if (existing != null) group.removeView(existing)
-                        bgImages.remove(pos)
-                        return
-                    }
-                    if (existing != null) {
-                        existing.alpha = opacity.coerceIn(0f, 1f)
-                        bgImages[pos] = existing
-                        return
-                    }
-                    val iv = ImageView(group.context).apply {
-                        tag = tagName
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        setLifecycleOwner(LifecycleOwnerProvider.lifecycleOwner)
-                        load(file.toFile()) {
-                            crossfade(false)
-                            memoryCachePolicy(CachePolicy.DISABLED)
-                            diskCachePolicy(CachePolicy.DISABLED)
-                        }
-                        alpha = opacity.coerceIn(0f, 1f)
-                        isClickable = false
-                        isFocusable = false
-                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    }
-                    group.addView(iv)
-                    bgImages[pos] = iv
-                    val loc = IntArray(2)
-                    group.getLocationInWindow(loc)
-                    WeLogger.i(
-                        TAG,
-                        "tab bg #" + pos + " added to " + group.javaClass.simpleName +
-                            " size=" + group.width + "x" + group.height +
-                            " y=" + loc[1],
-                    )
-                }
-
-                fun decorateAll() {
-                    for (i2 in 0 until viewPager.childCount) {
-                        val child = viewPager.getChildAt(i2)
-                        val idx = viewPager.indexOfChild(child)
-                        if (idx in 0..3) decoratePage(child, idx)
-                    }
-                }
-
-                decorateAll()
-                for (delay in longArrayOf(300L, 1200L, 3000L)) {
-                    viewPager.postDelayed({ runCatching { decorateAll() } }, delay)
-                }
-                WeLogger.i(TAG, "bg attached to pages, count=" + bgImages.size)
-
-                for (spec in arrayOf("addView" to 3, "addViewInLayout" to 3, "addViewInLayout" to 4)) {
-                    runCatching {
-                        viewPager.reflekt()
-                            .firstMethodOrNull { name = spec.first; parameterCount = spec.second }
-                            ?.hookAfter {
-                                val child = args.getOrNull(0) as? View
-                                val container = thisObject as? ViewGroup
-                                if (child != null && container != null) {
-                                    val idx = container.indexOfChild(child)
-                                    if (idx in 0..3) decoratePage(child, idx)
-                                }
-                            }
-                    }
-                }
-
-                // 切 Tab 时微信会更新标题栏内容并重设底色。
-                // 立刻抠一次不够——切页动画结束、页面 attach 完成后微信可能又设回去，
-                // 所以再补几次延迟重抠（通讯录/发现页尤其明显）。
-                fun refreshBars() {
-                    runCatching {
-                        val root = activity.window?.decorView as? ViewGroup
-                        if (root != null) makeTopBarsTransparent(root)
-                    }
-                }
-
-                tabsAdapter.reflekt()
-                    .firstMethodOrNull { name = "onPageSelected"; parameterCount = 1 }
-                    ?.hookAfter {
-                        runCatching { decorateAll() }
-                        refreshBars()
-                        val decorForDelay = activity.window?.decorView
-                        for (delay in longArrayOf(150L, 400L, 900L, 1600L)) {
-                            decorForDelay?.postDelayed({ refreshBars() }, delay)
-                        }
-                    }
-            } catch (e: Throwable) {
-                WeLogger.e(TAG, "applyTheme hookAfter 异常", e)
-            }
-        }
+    override fun onDisable() {
+        val was = activeInProcess
+        activeInProcess = false
+        if (was) ThemeStore.onTabThemeChanged()
     }
 
     private fun applyImmersiveStatusBar(activity: Activity) {
@@ -446,7 +261,6 @@ object TabTheme : ClickableFeature() {
         onOpenThemeList: () -> Unit,
         onSaveAs: () -> Unit
     ) {
-        var enabledState by remember { mutableStateOf(tabThemeEnabled) }
         var opacityState by remember { mutableFloatStateOf(opacity) }
         var transparentStatusBarState by remember { mutableStateOf(transparentStatusBar) }
 
@@ -467,15 +281,6 @@ object TabTheme : ClickableFeature() {
             title = { Text("四 Tab 主题背景") },
             text = {
                 DefaultColumn(scrollable = true) {
-                    ListItem(
-                        modifier = Modifier.clickable { enabledState = !enabledState },
-                        trailingContent = {
-                            Switch(checked = enabledState, onCheckedChange = null)
-                        },
-                        headlineContent = { Text("启用 Tab 主题") },
-                        supportingContent = { Text("为四个 Tab 分别设置背景图片") }
-                    )
-
                     Text(
                         text = "透明度: ${(opacityState * 100).toInt()}%",
                         style = MaterialTheme.typography.titleSmall,
@@ -543,14 +348,11 @@ object TabTheme : ClickableFeature() {
             dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
             confirmButton = {
                 Button(onClick = {
-                    tabThemeEnabled = enabledState
                     opacity = opacityState
                     transparentStatusBar = transparentStatusBarState
-                    if (enabledState) {
-                        showToast("设置已保存，重启微信生效")
-                    } else {
-                        showToast("已关闭 Tab 主题")
-                    }
+                    ThemeStore.ensureWallpaperEngine()
+                    onChanged()
+                    showToast("设置已保存并生效")
                     onDismiss()
                 }) { Text("保存") }
             }
@@ -712,8 +514,10 @@ object TabTheme : ClickableFeature() {
 
                     // Notify UI to refresh preview immediately
                     onPicked()
+                    ThemeStore.ensureWallpaperEngine()
+                    onChanged()
 
-                    showToast("${tabNames[tabIndex]} 背景已设置，重启微信生效")
+                    showToast("${tabNames[tabIndex]} 背景已设置并生效")
                 }.onFailure {
                     WeLogger.e(TAG, "failed to set tab background", it)
                     showToast("设置失败: ${it.message}")
@@ -736,6 +540,7 @@ object TabTheme : ClickableFeature() {
                 tabBackgrounds = loadConfig().tabBackgrounds - tabIndex
             )
             saveConfig(config)
+            onChanged()
         }
     }
 
@@ -788,6 +593,7 @@ object TabTheme : ClickableFeature() {
                 val config = DefaultJson.decodeFromString<TabThemeConfig>(configFile.readText())
                 saveConfig(config)
             }
+            onChanged()
         }.onFailure {
             WeLogger.e(TAG, "failed to switch theme", it)
         }

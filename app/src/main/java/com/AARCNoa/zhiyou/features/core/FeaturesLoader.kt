@@ -343,6 +343,10 @@ object FeaturesLoader {
             // 功能会"启动成功但完全没反应"——这是最难发现的一种失效。
             var loaded = 0
             items.filterIsInstance<IResolveDex>().forEach { item ->
+                // 白名单里列的是「本进程可能用到的功能」，不代表用户已开启；
+                // 未开启的功能主进程不会为它解析/写 dex 缓存，这里查不到缓存是正常状态，
+                // 不应每次 appbrand 启动都打 W 日志误导排查。
+                if (item is SwitchFeature && !item.effectiveEnabled) return@forEach
                 val name = (item as? BaseFeature)?.name ?: "?"
                 val path = runCatching { DexCacheManager.cachePathFor(item) }.getOrElse { "?" }
                 val exists = runCatching { java.io.File(path).exists() }.getOrDefault(false)

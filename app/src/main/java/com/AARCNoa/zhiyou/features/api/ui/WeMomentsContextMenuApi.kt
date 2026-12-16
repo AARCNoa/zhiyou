@@ -31,6 +31,12 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
     }
 
     private val menuItems = MenuRegistry<MenuItem>()
+    private val menuClickLock = Any()
+    private var lastHandledClickId = 0
+    private var lastHandledClickAt = 0L
+
+    /** 8.0.80 新旧菜单锚点可能同时命中同一次点击；短窗口内按 menuId 去重，避免转发执行两遍。 */
+    private const val MENU_CLICK_DEBOUNCE_MS = 700L
 
     fun addProvider(provider: IMenuItemsProvider) {
         ensureStarted()
@@ -290,6 +296,25 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
         val menuItem = param.args.getOrNull(0) as? android.view.MenuItem ?: return
         val clickedId = menuItem.itemId
         if (menuItems.snapshot().none { it.id == clickedId }) return
+
+        val now = android.os.SystemClock.uptimeMillis()
+        val duplicate = synchronized(menuClickLock) {
+            val same = clickedId == lastHandledClickId &&
+                now - lastHandledClickAt in 0..MENU_CLICK_DEBOUNCE_MS
+            if (!same) {
+                lastHandledClickId = clickedId
+                lastHandledClickAt = now
+            }
+            same
+        }
+        if (duplicate) {
+            WeLogger.w(TAG, "skip duplicate moments menu click id=$clickedId within ${MENU_CLICK_DEBOUNCE_MS}ms")
+            if (param.method is java.lang.reflect.Method) {
+                val returnType = (param.method as java.lang.reflect.Method).returnType
+                if (returnType == Void.TYPE) param.result = null
+            }
+            return
+        }
 
         val context = resolveContext(param.thisObject)
         if (context == null) {

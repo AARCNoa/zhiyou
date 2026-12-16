@@ -1,23 +1,23 @@
 {
-  "versionCode": 6,
-  "versionName": "1.4",
-  "publishedAt": "2026-12-15T15:51:09Z",
-  "changelog": "【防检测与兼容】\n· 强化统一防检测：补齐 normsg 系统调用/路径/root/Magisk/多开/maps/目录枚举/系统属性伪装\n· 修正 softtype 标签为整数格式并增加自检，补齐模块在 PackageManager 列表查询中的隐藏\n· 清理模块包名、路径等明文痕迹，提前加载 native 钩子，避免微信首次扫描前未生效\n· AO/Info.b 等检查链路保持正常基线行为，避免伪造返回值产生新特征\n\n【新增】\n· 朋友圈增强/历史入口适配 Flutter 与 SnsBrowseUI/SnsUserUI 原生页悬浮入口\n· 设置页按宿主版本过滤不适用的功能，模块健康检查与日志页支持分项加载\n· AI 助手支持档案缓存、损坏档案隔离备份、工具空参数校验、事件长度统一与记忆分页\n\n【修复】\n· 修复微信 8.0.79 上 normsg 库偏移差异导致的启动闪退，未匹配版本安全跳过 wrapper hook\n· 主屏幕 FAB：修复删除「清空未读/模块设置/重启微信/强行停止」后无法重新添加、选中后「添加」按钮置灰的问题\n· 对话归拢：修复归拢标记识别、分组 SQL 分类缓存与重复重建，降低越用越卡\n· 消息过滤：修复私聊/群聊/公众号规则生效范围文案与联系人选择不匹配\n· 朋友圈：修复历史入口显示/遮挡、媒体缓存阻塞扫描、失败地址重复请求、关键词过滤配置重复解析\n· 语音面板：音频准备与元数据读取移出主线程，支持异步准备与取消，修复旧回调误播放和卡顿\n· 配置备份：保留 Bool/Int/Long/Float/String/字节/序列化对象类型，修复恢复后变默认值\n· 进程识别：未识别进程回落修正，避免 push/appbrand 误加载全部功能导致内存暴涨\n· 修复模块热更新/数据清理的 root 执行提示与超时处理，补强模块加载失败反馈\n· 修复设置页、日志页、面板与聊天/朋友圈若干状态不同步和边界问题\n\n【优化】\n· 功能惰性加载与 Dex 解析串行化，减少启动耗时和无效功能加载\n· 对话分组 SQL 分类缓存、归拢标记单次扫描、消息过滤配置缓存、Xml 正则/时间格式/图标路径缓存\n· AI 助手：记忆处理优化，减少重复计算；群摘要改为后台加载，减少卡顿\n· 设置/日志/健康检查、朋友圈媒体处理等耗时操作移出主线程\n· 通知刷新合并到主线程，减少重复刷新\n· UI 面板、语音/贴纸、设置页交互与视觉整理，提升界面稳定性",
+  "versionCode": 7,
+  "versionName": "1.4.2",
+  "publishedAt": "2026-12-16T17:34:03Z",
+  "changelog": "【新增】\n· 主题工坊：最近页增加半透明灰色底衬，展开/收起平滑过渡\n· 四 Tab 主题背景：复用主题背景引擎，选图与切换主题后即时生效\n· 朋友圈：可隐藏自己动态时间旁的「分组」双人图标（保留删除按钮）\n\n【修复】\n· 修复锁屏进入聊天时消息整页空白\n· 修复朋友圈菜单/转发偶发执行两次\n\n【优化】\n· 切页面、从朋友圈返回不再闪原版画面，返回更流畅",
   "assets": [
     {
       "flavor": "legacy",
       "abi": "arm64-v8a",
       "urls": [
-        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4/app-legacy-arm64-v8a-release.apk",
-        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4/app-legacy-arm64-v8a-release.apk"
+        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-arm64-v8a-release.apk",
+        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-arm64-v8a-release.apk"
       ]
     },
     {
       "flavor": "legacy",
       "abi": "armeabi-v7a",
       "urls": [
-        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4/app-legacy-armeabi-v7a-release.apk",
-        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4/app-legacy-armeabi-v7a-release.apk"
+        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-armeabi-v7a-release.apk",
+        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-armeabi-v7a-release.apk"
       ]
     }
   ]

@@ -3,8 +3,11 @@ package com.AARCNoa.zhiyou.features.items.chat
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
+import android.app.KeyguardManager
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,6 +37,8 @@ import com.AARCNoa.zhiyou.ui.content.m3.RadioButtonWidget
 import com.AARCNoa.zhiyou.ui.content.m3.SegmentedColumn
 import com.AARCNoa.zhiyou.ui.content.m3.SwitchWidget
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
+import com.AARCNoa.zhiyou.utils.WeLogger
+import java.util.Collections
 import java.util.WeakHashMap
 
 /**
@@ -72,6 +77,8 @@ import java.util.WeakHashMap
 )
 object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
 
+    private const val TAG = "MessageEntranceAnimation"
+
     /**
      * 入场动效风格: 0=弹跳入场 1=平移滑入 2=重力掉落。
      * Geek 的 `key_slide_entrance_on` + `key_entrance_anim_style` 合并为单一 key,
@@ -99,6 +106,8 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
     private const val BOUNCE_ALL_GAP_MS = 500L
 
     private const val FADE_DURATION_MS = 250L
+    private const val WATCHDOG_BASE_MS = 1100L
+    private const val WATCHDOG_PER_ROW_MS = 50L
     private const val SLIDE_STAGGER_MS = 45L
     private const val SLIDE_DISTANCE_DP = 120f
     private const val DROP_DISTANCE_DP = 250f
@@ -115,6 +124,8 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
     private val activeSprings = WeakHashMap<View, MutableList<SpringAnimation>>()
     private val activeFades = WeakHashMap<View, ObjectAnimator>()
     private val animationGenerations = WeakHashMap<View, Int>()
+    private val animatedViews: MutableSet<View> =
+        Collections.newSetFromMap(WeakHashMap())
 
     /** 侧滑队列 (对应 Geek 的 `ob0.a`), 下一帧按 position 排序错峰播放 */
     private val pendingSlides = ArrayList<SlideEntry>()
@@ -205,6 +216,11 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
                         BOUNCE_ALL_GAP_MS
             if (!shouldAnimate) return@hookAfter
 
+            // 锁屏点通知进入聊天时，窗口尚未真正展示；此时启动的 ObjectAnimator/Spring
+            // 可能一直停在起点（alpha=0），解锁后整页消息看起来是空白。锁屏状态下直接
+            // 保持可见，等屏幕上真实展示时再不播动画，避免把消息行留在透明态。
+            if (isScreenLocked(itemView)) return@hookAfter
+
             if (entranceStyle == STYLE_BOUNCE) {
                 playBounce(itemView)
             } else {
@@ -219,12 +235,40 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
         mainHandler.removeCallbacks(drainRunnable)
         drainPosted = false
         pendingSlides.clear()
-        (activeSprings.keys + activeFades.keys + animationGenerations.keys)
+        (activeSprings.keys + activeFades.keys + animationGenerations.keys + animatedViews)
             .toSet()
             .forEach(::resetRow)
         animationGenerations.clear()
         activeSprings.clear()
         activeFades.clear()
+        animatedViews.clear()
+    }
+
+    private fun isScreenLocked(view: View): Boolean = runCatching {
+        val power = view.context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (power != null && !power.isInteractive) return@runCatching true
+        val keyguard = view.context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        keyguard?.isKeyguardLocked == true
+    }.getOrDefault(false)
+
+    /**
+     * 给正在播放入场动画的消息行加一次「必须可见」兜底。
+     * 锁屏/窗口未获得焦点/系统暂停 Choreographer 时动画可能停在 alpha=0；
+     * 超时后仍不可见就复位成最终态，避免整页消息保持空白。
+     */
+    private fun armVisibilityWatchdog(view: View, extraDelayMs: Long = 0L) {
+        animatedViews.add(view)
+        val generation = animationGenerations[view] ?: 0
+        mainHandler.postDelayed({
+            if ((animationGenerations[view] ?: 0) != generation) return@postDelayed
+            if (view.alpha < 0.99f || view.scaleX < 0.99f || view.scaleY < 0.99f) {
+                WeLogger.w(
+                    TAG,
+                    "entrance animation stuck at alpha=${view.alpha}, scale=${view.scaleX}; restoring row"
+                )
+                resetRow(view)
+            }
+        }, WATCHDOG_BASE_MS + extraDelayMs)
     }
 
     /** 对应 Geek `vh.j`: 取消动画并复位全部 transform */
@@ -254,6 +298,7 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
         startSpring(view, DynamicAnimation.SCALE_X, 1f, SPRING_STIFFNESS_BOUNCE, SPRING_DAMPING_BOUNCE)
         startSpring(view, DynamicAnimation.SCALE_Y, 1f, SPRING_STIFFNESS_BOUNCE, SPRING_DAMPING_BOUNCE)
         startFade(view, 0L)
+        armVisibilityWatchdog(view)
     }
 
     /** 侧滑/掉落路径 (对应 Geek ob0.a + od 队列 + lb0 弹簧) */
@@ -279,6 +324,11 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
             msgId = msgId,
             style = style,
             generation = animationGenerations[view] ?: 0,
+        )
+        // 队列里的行会延迟 fade；按位置给 watchdog 留出同样的错峰时间
+        armVisibilityWatchdog(
+            view,
+            extraDelayMs = position.coerceIn(0, 30) * SLIDE_STAGGER_MS,
         )
         if (!drainPosted) {
             drainPosted = true

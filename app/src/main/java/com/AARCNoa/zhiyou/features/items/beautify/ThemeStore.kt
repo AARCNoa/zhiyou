@@ -10,12 +10,15 @@ import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.widget.CompoundButton
 import android.widget.ImageView
+import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
@@ -118,9 +121,15 @@ object ThemeStore : ClickableFeature() {
         "setStart2EndBgColorByActionBar",
         "setEnd2StartBgColorByNavigationBar",
     )
-    private val BOUNCE_DRAWABLE_SETTERS = arrayOf("setBg", "setStart2EndBg", "setEnd2StartBg")
+    private val BOUNCE_DRAWABLE_SETTERS = arrayOf(
+        "setBg", "setStart2EndBg", "setEnd2StartBg",
+        "setMStart2EndBg", "setMEnd2StartBg",
+        "setMStart2EndBgByActionBar", "setMEnd2StartBgByNavigationBar",
+    )
     private const val LAUNCHER_UI_CLASS = "com.tencent.mm.ui.LauncherUI"
     private const val CHATTING_UI_CLASS = "com.tencent.mm.ui.chatting.ChattingUI"
+    /** 最近页（下拉小程序/最近使用）的半透明深灰遮罩：白字需要底衬，同时仍能透出主题壁纸。 */
+    private const val RECENT_SCRIM_COLOR = 0xCC262626.toInt()
     private const val LEFT_BUBBLE_FILE = "left_bubble.9.png"   // 对方
     private const val RIGHT_BUBBLE_FILE = "right_bubble.9.png" // 自己
     private const val CUSTOM_BUBBLES_PREF_KEY = "自定义消息气泡"
@@ -148,9 +157,69 @@ object ThemeStore : ClickableFeature() {
     /** 当前已经被调成半透明的 Drawable（同一个 Drawable 不重复处理）。 */
     private val appliedBackgrounds = WeakHashMap<View, Drawable>()
 
+    /** 必须保持全透明（alpha=0）的底衬，滑杆刷新时不能被重新压回半透明。 */
+    private val zeroedBackgrounds = WeakHashMap<Drawable, Boolean>()
+
     /** View 背景 Drawable 的原始 alpha（恢复默认时还原）。 */
     private val originalBgAlpha = WeakHashMap<View, Int>()
     private val originalImageAlpha = WeakHashMap<ImageView, Int>()
+
+    /** ListView 分割线/缓存色原值（恢复默认时还原）。 */
+    private val originalDividers = WeakHashMap<ListView, DividerBackup>()
+    private val originalCacheHints = WeakHashMap<ListView, Int>()
+
+    /** RecyclerView ItemDecoration 里被隐藏的分割线 Drawable 原 alpha。 */
+    private val originalDecorationAlpha = WeakHashMap<Drawable, Int>()
+
+    private val recentPreDrawVto = WeakHashMap<View, ViewTreeObserver>()
+    private val recentVisibleState = WeakHashMap<View, Boolean>()
+    /** 已经挂过展开监听的最近页宿主；避免每次 resume 重复添加。 */
+    private val recentWatchedHosts = WeakHashMap<View, Boolean>()
+    private val tabPagers = WeakHashMap<Activity, ViewGroup>()
+
+    /**
+     * 最近页底衬：页面背景固定为「壁纸 + 灰层」LayerDrawable，灰层 alpha 随下拉位置 0..0xCC 变化。
+     * 最近页内容自身透明，灰层在壁纸之上、内容之下，不切 background 对象，展开/收起不闪。
+     */
+    private var recentScrimAlpha = 0
+    private val dimTabWallpapers = WeakHashMap<ViewGroup, Drawable>()
+    private val scrimDrawables = WeakHashMap<ViewGroup, ColorDrawable>()
+    /** 关闭主题恢复原背景时，临时绕过「页面背景必须保持壁纸」的拦截。 */
+    private var bypassPageBackgroundGuard = false
+    /** 「壁纸 + 灰」层：必须绕过透明化 hook，否则会被压成 backgroundAlpha()（滑杆拉满时直接变 0）。 */
+    private val scrimLayers = WeakHashMap<Drawable, Boolean>()
+    private val recentLoc = IntArray(2)
+    /** FrostedContentView.setFrostedEnabled(boolean)：缓存 Method，避免每次布局/扫描都反射查找。 */
+    private val setFrostedEnabledMethod: java.lang.reflect.Method? by lazy {
+        val app = HostApplication
+        if (app == null) {
+            null
+        } else {
+            runCatching {
+                Class.forName("com.tencent.mm.ui.FrostedContentView", false, app.classLoader)
+                    .getMethod("setFrostedEnabled", java.lang.Boolean.TYPE)
+            }.getOrNull()
+        }
+    }
+    /** API 31 的 View.setRenderEffect：只解析一次，供面板清理复用。 */
+    private val setRenderEffectMethod: java.lang.reflect.Method? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                val effectClass = Class.forName("android.graphics.RenderEffect")
+                View::class.java.getMethod("setRenderEffect", effectClass)
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+
+    /** Tab 页索引与延迟重扫去重。 */
+    private val pageIndexes = WeakHashMap<ViewGroup, Int>()
+    private val rescanScheduled = WeakHashMap<ViewGroup, Boolean>()
+    private val pageGlobalWatchers =
+        java.util.Collections.newSetFromMap(WeakHashMap<ViewGroup, Boolean>())
+
+    private data class DividerBackup(val divider: Drawable?, val alpha: Int)
 
 
     /** 被清空的灰阶 tint（恢复默认时还原）。 */
@@ -288,7 +357,7 @@ object ThemeStore : ClickableFeature() {
             ensureChatHooks()
             ensureBounceHooks()
             ensureRestored("Activity.onResume")
-            if (activeThemeId.isNotEmpty()) {
+            if (isThemeActive()) {
                 try { applyThemeTo(activity) } catch (e: Throwable) { WeLogger.w(TAG, "onActivityResumed 应用主题异常", e) }
             }
         }
@@ -472,9 +541,38 @@ object ThemeStore : ClickableFeature() {
         } catch (e: Throwable) { WeLogger.w(TAG, "复制失败：${src.name} → ${dst.name}", e) }
     }
 
-    /** 壁纸文件（内置主题提取文件）。 */
-    private fun wallpaperSource(): java.nio.file.Path? =
-        builtinTheme(activeThemeId)?.let { builtinWallpaperFile(it) }?.takeIf { it.exists() }
+    /** 是否有任一壁纸引擎需要工作：内置主题（主题商城）或 TabTheme 的独立 Tab 壁纸。 */
+    private fun isThemeActive(): Boolean = activeThemeId.isNotEmpty() || TabTheme.activeInProcess
+
+    /** TabTheme 配置变化后调用：清缓存并按当前激活状态统一重铺或还原。 */
+    internal fun onTabThemeChanged() {
+        wallpaperBitmapPath = null
+        wallpaperBitmap = null
+        tabWallpaperPaths.clear()
+        if (isThemeActive()) {
+            applyThemeToAllLive()
+        } else {
+            removeTabWallpapers()
+            restorePageBackgrounds()
+            restoreChatBackgrounds()
+        }
+    }
+
+    /** 让 TabTheme 也能保证生命周期回调与 hook 可用（不依赖主题商城开关是否打开）。 */
+    internal fun ensureWallpaperEngine() {
+        ensureCallbacks()
+        ensureChatHooks()
+        ensureBounceHooks()
+    }
+
+    /** Tab 页壁纸：TabTheme 同索引图片优先，其次内置主题壁纸；聊天背景（index=null）只用内置壁纸。 */
+    private fun wallpaperSource(index: Int? = null): java.nio.file.Path? {
+        if (index != null) TabTheme.wallpaperFileFor(index)?.let { return it }
+        return builtinTheme(activeThemeId)?.let { builtinWallpaperFile(it) }?.takeIf { it.exists() }
+    }
+
+    private fun tabWallpaperAlpha(index: Int): Int =
+        if (TabTheme.wallpaperFileFor(index) != null) TabTheme.effectiveAlpha() else 255
 
     // ══════════════════════════════════════════════════════════
     // 应用范围：只有消息主页/通讯录/发现/我（LauncherUI 四页）与聊天背景
@@ -486,8 +584,11 @@ object ThemeStore : ClickableFeature() {
     }
 
     private fun applyThemeTo(activity: Activity) {
-        if (activeThemeId.isEmpty()) return
+        if (!isThemeActive()) return
         if (isLauncherUI(activity)) {
+            if (TabTheme.activeInProcess) {
+                runCatching { TabTheme.applyStatusBarIfNeeded(activity) }
+            }
             applyTabWallpapers(activity)
             // 聊天页在 8.x 既可能是独立 Activity，也可能是 LauncherUI 里的 Fragment；
             // 后者没有 Activity resume 信号，这里顺带扫一次。
@@ -529,17 +630,33 @@ object ThemeStore : ClickableFeature() {
     // ══════════════════════════════════════════════════════════
     private fun applyTabWallpapers(activity: Activity) {
         val decor = activity.window?.decorView ?: return
-        fun decorateOnce() {
-            if (activeThemeId.isEmpty()) return
-            val pager = findTabPager(activity) ?: return
+        fun decorateOnce(): Boolean {
+            if (!isThemeActive()) return true
+            val cached = tabPagers[activity]
+            val pager = if (cached != null && cached.isAttachedToWindow && cached.childCount >= 2) {
+                cached
+            } else {
+                findTabPager(activity)?.also { tabPagers[activity] = it }
+            }
+            if (pager == null) return false
             watchPager(pager)
             decorateTabPages(pager)
+            return true
         }
-        decorateOnce()
-        // ViewPager / 子页可能晚于 onResume 创建（尤其冷启动）。
-        // 补几次「重新找 pager」，不能只在找到 pager 后补。
+        // 已有 pager（绝大多数 resume，包括从朋友圈/聊天返回）直接复用，不再整棵 decor 重扫。
+        if (decorateOnce()) return
+        // 冷启动页面晚建时才重试；一旦找到 pager，后续定时器直接跳过。
         for (delay in longArrayOf(300L, 900L, 1800L, 3000L)) {
-            decor.postDelayed({ runCatching { decorateOnce() } }, delay)
+            decor.postDelayed({
+                runCatching {
+                    val cached = tabPagers[activity]
+                    if (isThemeActive() &&
+                        (cached == null || !cached.isAttachedToWindow || cached.childCount < 2)
+                    ) {
+                        decorateOnce()
+                    }
+                }
+            }, delay)
         }
     }
 
@@ -585,8 +702,7 @@ object ThemeStore : ClickableFeature() {
         if (!watchedPagers.add(pager)) return
         runCatching {
             pager.viewTreeObserver.addOnGlobalLayoutListener {
-                if (activeThemeId.isEmpty()) return@addOnGlobalLayoutListener
-                runCatching { decorateTabPages(pager) }
+                if (isThemeActive()) decorateTabPages(pager)
             }
         }.onFailure {
             watchedPagers.remove(pager)
@@ -595,7 +711,7 @@ object ThemeStore : ClickableFeature() {
     }
 
     private fun decorateTabPages(pager: ViewGroup) {
-        if (activeThemeId.isEmpty()) return
+        if (!isThemeActive()) return
         val count = minOf(4, pager.childCount)
         for (index in 0 until count) {
             val page = pager.getChildAt(index) as? ViewGroup ?: continue
@@ -603,49 +719,142 @@ object ThemeStore : ClickableFeature() {
         }
     }
 
+    /** 页面布局/内容变化后延迟补扫一次，避开 Layout 回调内改背景。 */
+    private fun schedulePageRescan(page: ViewGroup, delayMs: Long = 80L) {
+        if (!isThemeActive() || !page.isShown || !tabWallpapers.containsKey(page)) return
+        if (rescanScheduled.containsKey(page)) return
+        rescanScheduled[page] = true
+        val index = pageIndexes[page] ?: 0
+        page.postDelayed({
+            rescanScheduled.remove(page)
+            if (isThemeActive() && tabWallpapers.containsKey(page)) {
+                runCatching { ensureTabWallpaper(page, index) }
+            }
+        }, delayMs.coerceAtLeast(40L))
+    }
+
     private fun ensureTabWallpaper(page: ViewGroup, index: Int) {
-        if (activeThemeId.isEmpty()) return
-        val theme = currentTheme() ?: return
-        val wallpaperPath = wallpaperSource()?.absolutePathString()
+        if (!isThemeActive()) return
+        val theme = currentTheme()
+        pageIndexes[page] = index
+        // 页面自身也挂全局布局监听：懒加载内容 attach 后即便 pager 没触发也能补扫。
+        // 只监听可见页，切到后台 Tab 的页面布局不再触发整页重扫。
+        if (pageGlobalWatchers.add(page)) {
+            runCatching {
+                page.viewTreeObserver.addOnGlobalLayoutListener {
+                    if (isThemeActive() && page.isShown) schedulePageRescan(page)
+                }
+            }
+        }
+        val src = wallpaperSource(index)
+        val wallpaperPath = src?.absolutePathString()
+        val alpha = tabWallpaperAlpha(index)
         val current = tabWallpapers[page]
-        // 背景可能被微信重设；换主题时路径也会变，两种情况都重建一次。
-        if (current == null || tabWallpaperPaths[page] != wallpaperPath || page.background !== current) {
-            val bitmap = wallpaperBitmapFor(wallpaperSource())
+        val currentDim = dimTabWallpapers[page]
+        // 背景可能被微信重设；换主题/换 Tab 图片时路径也会变，两种情况都重建一次。
+        // 最近页展开时页面背景会临时换成压暗层，那是我们自己设置的状态，不能当成被重设。
+        val applied = page.background
+        if (current == null || tabWallpaperPaths[page] != wallpaperPath ||
+            (applied !== current && applied !== currentDim)
+        ) {
+            val bitmap = wallpaperBitmapFor(src)
             val drawable: Drawable = if (bitmap != null) {
-                BitmapDrawable(page.resources, bitmap)
+                BitmapDrawable(page.resources, bitmap).also { it.alpha = alpha }
             } else {
-                // 壁纸文件缺失：回退主题色
-                ColorDrawable(theme.previewColor.toInt())
+                // 壁纸文件缺失：内置主题回退主题色；仅 TabTheme 无图时透明
+                if (theme != null) ColorDrawable(theme.previewColor.toInt()) else ColorDrawable(0)
             }
-            if (!pageOriginalBackgrounds.containsKey(page)) {
-                pageOriginalBackgrounds[page] = page.background
+            if (!pageOriginalBackgrounds.containsKey(page) &&
+                applied !== current && applied !== currentDim
+            ) {
+                pageOriginalBackgrounds[page] = applied
             }
-            page.background = drawable
             tabWallpapers[page] = drawable
+            val gray = ColorDrawable(RECENT_SCRIM_COLOR)
+            if (recentScrimAlpha > 0) gray.alpha = recentScrimAlpha
+            val dimLayer = android.graphics.drawable.LayerDrawable(arrayOf(drawable, gray))
+            scrimLayers[dimLayer] = true
+            dimTabWallpapers[page] = dimLayer
+            scrimDrawables[page] = gray
             tabWallpaperPaths[page] = wallpaperPath
+            applyTabPageBackground(page)
             WeLogger.d(TAG, "tab #$index 壁纸层已挂载：${page.javaClass.simpleName}")
         } else {
-            // 壁纸本身始终不透明；透明度只作用于列表/卡片的底衬。
-            current.alpha = 255
+            // 只用当前透明度更新壁纸层（TabTheme 的透明度滑杆），不要动灰色 LayerDrawable 的 alpha。
+            current.alpha = alpha
         }
-        runCatching {
-            page.javaClass.getMethod("setFrostedEnabled", java.lang.Boolean.TYPE).invoke(page, false)
-        }
+        runCatching { setFrostedEnabledMethod?.invoke(page, false) }
         if (frostedDisabledPages.put(page, true) == null) {
             WeLogger.d(TAG, "tab #$index 已关闭页面磨砂层")
         }
         if (bounceHandledPages.put(page, true) == null) {
             runCatching { clearBounceBackground(page) }
         }
-        // 只处理这四个页面：清掉内部的白/灰/黑底衬，让壁纸从 UI 下方透出来。
-        // 页面内容是懒加载的，所以按页节流重扫，迟到创建/被微信重设的背景也能清掉。
-        val now = android.os.SystemClock.uptimeMillis()
-        val last = lastBackgroundClearAt[page] ?: 0L
-        if (now - last >= 400L) {
-            lastBackgroundClearAt[page] = now
-            val cleared = runCatching { clearPageBackgrounds(page) }.getOrDefault(0)
-            if (cleared > 0) WeLogger.d(TAG, "tab #$index 透明底衬 $cleared 个")
+        // 最近页容器（TaskBarContainer）固定在首页 Tab #0 内；只对可见页做补扫/清底，
+        // 后台 Tab 的布局不再触发整页全树遍历。
+        if (page.isShown) {
+            if (index == 0 && recentWatchedHosts.keys.none { it.javaClass.name.contains("TaskBarContainer") }) {
+                scanAndWatchRecentHosts(page, maxVisited = 2500)
+            }
+            // 只处理这四个页面：清掉内部的白/灰/黑底衬，让壁纸从 UI 下方透出来。
+            val now = android.os.SystemClock.uptimeMillis()
+            val last = lastBackgroundClearAt[page] ?: 0L
+            if (now - last >= 400L) {
+                lastBackgroundClearAt[page] = now
+                val cleared = runCatching { clearPageBackgrounds(page) }.getOrDefault(0)
+                if (cleared > 0) WeLogger.d(TAG, "tab #$index 透明底衬/分割线 $cleared 处")
+            } else {
+                // 懒加载内容常常在 400ms 节流窗口内 attach，之后又没有新的布局事件。
+                // 被节流时必须补排一次延迟扫描，否则「我」页只扫到 2 个底衬。
+                schedulePageRescan(page, 420L - (now - last))
+            }
         }
+    }
+
+    /**
+     * 某页当前应该使用的背景：始终用「壁纸 + 灰」层，平时灰层 alpha=0。
+     * 这样展开/收起只动灰层 alpha，不切换 background 对象，不会闪。
+     */
+    private fun pageBackgroundFor(page: ViewGroup): Drawable? {
+        dimTabWallpapers[page]?.let { return it }
+        return tabWallpapers[page]
+    }
+
+    /** 按最近页底衬不透明度更新灰色层；背景固定为 LayerDrawable，不来回替换。 */
+    private fun applyTabPageBackground(page: ViewGroup) {
+        val want = pageBackgroundFor(page) ?: return
+        scrimDrawables[page]?.alpha = recentScrimAlpha
+        if (page.background !== want) page.background = want
+    }
+
+    /** 最近页展开时按面板位置连续计算灰底不透明度，收起即回到 0。 */
+    private fun updateRecentPanelDim(host: View) {
+        if (!isThemeActive()) return
+        // 只由 TaskBarContainer 驱动；AppBrandDesktopContainerView 是它内部的兄弟层，
+        // 自身测量可能滞后，若也参与切换会把刚铺好的底衬又撤掉。
+        if (!host.javaClass.name.contains("TaskBarContainer")) return
+        val loc = recentLoc
+        host.getLocationOnScreen(loc)
+        val h = host.height
+        val targetAlpha = if (!host.isShown || h <= 0) {
+            0
+        } else {
+            // 收起态 y≈-h*0.9，完全展开 y=0；中间按位置线性淡入，不再到阈值突然切换。
+            val start = -h * 0.9f
+            val progress = ((loc[1] - start) / (0f - start)).coerceIn(0f, 1f)
+            (progress * 0xCC).toInt()
+        }
+        val prevAlpha = recentScrimAlpha
+        if (targetAlpha == prevAlpha) return
+        recentScrimAlpha = targetAlpha
+        if (prevAlpha == 0 || targetAlpha == 0) {
+            WeLogger.d(
+                TAG,
+                "最近页底衬切换：$prevAlpha -> $targetAlpha " +
+                    "y=${loc[1]} h=$h pages=${tabWallpapers.size} shown=${host.isShown}",
+            )
+        }
+        tabWallpapers.keys.toList().forEach { applyTabPageBackground(it) }
     }
 
     private fun wallpaperBitmapFor(src: java.nio.file.Path?): Bitmap? {
@@ -677,7 +886,23 @@ object ThemeStore : ClickableFeature() {
             if (visited >= 6000 || depth > 32) return
             visited++
             val fullPage = v.width.toLong() * v.height >= screen / 2
-            val control = v is TextView || v is ImageView || v is ProgressBar ||
+            val thinBar = isFullWidthThinBar(v)
+            // 列表分割线不是 View.background，必须单独清；主题页的黑色横条大多来自这里。
+            if (v is ListView) {
+                if (neutralizeListDecorations(v)) {
+                    cleared++
+                    WeLogger.d(TAG, "已透明化 ListView 分割线：${v.javaClass.simpleName}")
+                }
+            } else if (v.javaClass.name == "androidx.recyclerview.widget.RecyclerView") {
+                if (neutralizeRecyclerDecorations(v)) cleared++
+            }
+            // ImageView 也要处理背景：微信「我」页状态卡等占位块会挂在 ImageView 上。
+            // 空 TextView 的纯色底块同样是占位方块（状态条右侧空白方块常见来源），
+            // 只跳过有文字的真实控件。
+            val emptyPlaceholder = v is TextView && v.text.isNullOrEmpty() &&
+                v.background is ColorDrawable &&
+                v.background !is BitmapDrawable
+            val control = (v is TextView && !emptyPlaceholder) || v is ProgressBar ||
                 v is SeekBar || v is CompoundButton
             if (!control) {
                 val bg = v.background
@@ -686,15 +911,20 @@ object ThemeStore : ClickableFeature() {
                         // 微信可能自己改回不透明，每轮按滑杆重新压一次。
                         val original = originalBgAlpha[v] ?: 255
                         runCatching {
-                            bg.alpha = if (fullPage && bg is ColorDrawable) {
-                                0
-                            } else {
+                            val clearWhole = fullPage || thinBar ||
+                                zeroedBackgrounds.containsKey(bg)
+                            bg.alpha = if (clearWhole &&
+                                (bg is ColorDrawable || bg is GradientDrawable)
+                            ) 0 else {
                                 minOf(original, backgroundAlpha())
                             }
                         }
                     } else {
                         val originalAlpha = bg.alpha
-                        if (makeBackgroundTranslucent(bg, fullPage = fullPage)) {
+                        val wholeBar = fullPage || thinBar
+                        val placeholder = (v is ImageView && v.drawable == null) ||
+                            emptyPlaceholder
+                        if (makeBackgroundTranslucent(bg, fullPage = wholeBar || placeholder)) {
                             if (!originalBgAlpha.containsKey(v)) {
                                 originalBgAlpha[v] = originalAlpha
                             }
@@ -717,30 +947,124 @@ object ThemeStore : ClickableFeature() {
         return cleared
     }
 
+    /** 把 ListView 的分割线压成全透明（保留分割线高度），并清掉列表缓存色。 */
+    private fun neutralizeListDecorations(list: ListView): Boolean {
+        var changed = false
+        val divider = list.divider
+        if (divider != null && divider.alpha != 0 && isNeutralListDivider(divider)) {
+            if (!originalDividers.containsKey(list)) {
+                originalDividers[list] = DividerBackup(divider, divider.alpha)
+            }
+            if (!originalDecorationAlpha.containsKey(divider)) {
+                originalDecorationAlpha[divider] = divider.alpha
+            }
+            runCatching {
+                divider.mutate()
+                divider.alpha = 0
+                changed = true
+            }
+        }
+        val cacheHint = list.cacheColorHint
+        if (cacheHint != 0 && isNeutralBackdrop(cacheHint)) {
+            if (!originalCacheHints.containsKey(list)) originalCacheHints[list] = cacheHint
+            runCatching {
+                list.cacheColorHint = 0
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private fun isNeutralListDivider(divider: Drawable): Boolean {
+        if (divider is ColorDrawable) return isNeutralBackdrop(divider.color)
+        // ListView.divider 本身就是分割装饰：NinePatch / StateList / 自定义分割线在主题页
+        // 统一隐藏（保留 dividerHeight 间距），避免留下黑色横条。
+        return true
+    }
+
+    /** RecyclerView 的分割线装饰（DividerItemDecoration 等）内部 Drawable 直接隐藏。 */
+    private fun neutralizeRecyclerDecorations(rv: View): Boolean {
+        var changed = false
+        runCatching {
+            val count = rv.javaClass.getMethod("getItemDecorationCount")
+                .invoke(rv) as? Int ?: 0
+            if (count <= 0) return false
+            val getAt = rv.javaClass.getMethod(
+                "getItemDecorationAt",
+                Int::class.javaPrimitiveType,
+            )
+            for (i in 0 until count) {
+                val deco = getAt.invoke(rv, i) ?: continue
+                var clazz: Class<*>? = deco.javaClass
+                var depth = 0
+                while (clazz != null && clazz != Any::class.java && depth++ < 6) {
+                    for (field in clazz.declaredFields) {
+                        if (field.type != Drawable::class.java) continue
+                        runCatching {
+                            field.isAccessible = true
+                            val d = field.get(deco) as? Drawable ?: return@runCatching
+                            if (d.alpha == 0) return@runCatching
+                            val neutralDivider = (d is ColorDrawable &&
+                                isNeutralBackdrop(d.color)) ||
+                                d is GradientDrawable ||
+                                deco.javaClass.name.contains("Divider", ignoreCase = true)
+                            if (!neutralDivider) return@runCatching
+                            if (!originalDecorationAlpha.containsKey(d)) {
+                                originalDecorationAlpha[d] = d.alpha
+                            }
+                            d.mutate()
+                            d.alpha = 0
+                            changed = true
+                        }
+                    }
+                    clazz = clazz.superclass
+                }
+            }
+        }
+        return changed
+    }
+
+    /** 主题页顶部/分组之间常见整宽细横条：不是整页，但属于装饰底条，主题下要全透明。 */
+    private fun isFullWidthThinBar(view: View): Boolean {
+        if (view.height <= 0) return false
+        val density = view.resources.displayMetrics.density
+        if (view.height > (36f * density).toInt()) return false
+        val parentWidth = (view.parent as? View)?.width ?: 0
+        return parentWidth > 0 && view.width >= (parentWidth * 0.88f).toInt()
+    }
+
     /**
      * 直接改 View 现有背景 Drawable 的 alpha（不换背景对象）。
      *
      * 只调 Drawable.alpha，不碰 padding / 圆角 / 状态列表，所以控件位置不会漂移，
      * 也不会受「先 setBackground 再被微信重设」的影响。
      * - BitmapDrawable（普通图片）不动；
-     * - ColorDrawable 只动灰阶（白/浅灰/深灰/黑）；
-     * - NinePatch / Gradient / StateList / Ripple / Layer 等底衬统一 setAlpha。
+     * - 平铺纯灰阶 ColorDrawable（白/灰/黑底块）一律全透明，否则浅灰底块会在
+     *   壁纸上留下空白方块、黑色横条；
+     * - 圆角 GradientDrawable 等底衬按滑杆保留半透明；
+     * - 整页底图/模糊图/细横条直接全透明。
      */
     private fun makeBackgroundTranslucent(
         bg: Drawable,
         allowBitmap: Boolean = false,
         fullPage: Boolean = false,
     ): Boolean {
+        if (scrimLayers.containsKey(bg)) return false
         // 普通页面里的 BitmapDrawable 是头像/图片，不能动；
         // 下拉小程序面板里的 BitmapDrawable 是模糊灰层，要允许压透明。
         if (bg is BitmapDrawable && !allowBitmap) return false
+        val flatNeutral = bg is ColorDrawable && isNeutralBackdrop(bg.color)
         if (bg is ColorDrawable && !isNeutralBackdrop(bg.color)) return false
         return runCatching {
             bg.mutate()
             val original = bg.alpha
-            // 整页大小的灰底（通讯录列表底）直接全透明，否则会留一层灰纱，
-            // 看起来比消息页暗。列表行/小卡片仍按滑杆保留底衬。
-            bg.alpha = if (fullPage && bg is ColorDrawable) 0 else minOf(original, backgroundAlpha())
+            val target = if (flatNeutral ||
+                (fullPage && (bg is ColorDrawable ||
+                    allowBitmap || bg is GradientDrawable))
+            ) 0 else minOf(original, backgroundAlpha())
+            if (target == 0) zeroedBackgrounds[bg] = true
+            else zeroedBackgrounds.remove(bg)
+            bg.alpha = target
             true
         }.getOrDefault(false)
     }
@@ -758,16 +1082,25 @@ object ThemeStore : ClickableFeature() {
     }
 
     private fun removeTabWallpapers() {
-        tabWallpapers.entries.toList().forEach { (page, drawable) ->
-            runCatching {
-                if (page.background === drawable) {
-                    page.background = pageOriginalBackgrounds[page]
+        bypassPageBackgroundGuard = true
+        try {
+            tabWallpapers.entries.toList().forEach { (page, drawable) ->
+                runCatching {
+                    val dim = dimTabWallpapers[page]
+                    if (page.background === drawable || (dim != null && page.background === dim)) {
+                        page.background = pageOriginalBackgrounds[page]
+                    }
+                    runCatching { setFrostedEnabledMethod?.invoke(page, true) }
                 }
-                page.javaClass.getMethod("setFrostedEnabled", java.lang.Boolean.TYPE)
-                    .invoke(page, true)
             }
+        } finally {
+            bypassPageBackgroundGuard = false
         }
         tabWallpapers.clear()
+        dimTabWallpapers.clear()
+        scrimDrawables.clear()
+        scrimLayers.clear()
+        recentScrimAlpha = 0
         tabWallpaperPaths.clear()
         pageOriginalBackgrounds.clear()
         frostedDisabledPages.clear()
@@ -777,6 +1110,18 @@ object ThemeStore : ClickableFeature() {
         originalBgAlpha.entries.toList().forEach { (view, alpha) ->
             runCatching { view.background?.alpha = alpha }
         }
+        originalDividers.entries.toList().forEach { (list, backup) ->
+            runCatching {
+                list.divider = backup.divider
+                backup.divider?.alpha = backup.alpha
+            }
+        }
+        originalCacheHints.entries.toList().forEach { (list, hint) ->
+            runCatching { list.cacheColorHint = hint }
+        }
+        originalDecorationAlpha.entries.toList().forEach { (drawable, alpha) ->
+            runCatching { drawable.alpha = alpha }
+        }
         clearedTints.entries.toList().forEach { (view, tint) ->
             runCatching { view.backgroundTintList = tint }
         }
@@ -785,9 +1130,16 @@ object ThemeStore : ClickableFeature() {
         }
         originalBgAlpha.clear()
         originalImageAlpha.clear()
+        originalDividers.clear()
+        originalCacheHints.clear()
+        originalDecorationAlpha.clear()
+        zeroedBackgrounds.clear()
+        restoreRecentScrims()
         clearedTints.clear()
         appliedBackgrounds.clear()
         lastBackgroundClearAt.clear()
+        rescanScheduled.clear()
+        pageIndexes.clear()
     }
 
     // ══════════════════════════════════════════════════════════
@@ -801,7 +1153,7 @@ object ThemeStore : ClickableFeature() {
             clazz.reflekt().constructors().forEach { ctor ->
                 ctor.hookAfter {
                     val iv = thisObject as? ImageView ?: return@hookAfter
-                    if (activeThemeId.isEmpty()) return@hookAfter
+                    if (!isThemeActive()) return@hookAfter
                     // 微信在构造后还会写默认/用户背景，这里延后覆盖一次。
                     iv.post { runCatching { applyChatWallpaperTo(iv) } }
                     iv.postDelayed({ runCatching { applyChatWallpaperTo(iv) } }, 600L)
@@ -833,11 +1185,32 @@ object ThemeStore : ClickableFeature() {
                 View::class.reflekt()
                     .firstMethodOrNull { this.name = name; parameterCount = 1 }
                     ?.hookBefore {
-                        if (activeThemeId.isEmpty()) return@hookBefore
+                        if (!isThemeActive()) return@hookBefore
                         val view = thisObject as? View ?: return@hookBefore
+                        if (!bypassPageBackgroundGuard && view is ViewGroup) {
+                            val pageBg = pageBackgroundFor(view)
+                            if (pageBg != null) {
+                                // 切 Tab 时微信会重设页面背景/磨砂；当帧直接换回主题背景，避免闪一下原皮。
+                                if (args.isNotEmpty()) {
+                                    args[0] = pageBg
+                                }
+                                if (recentScrimAlpha > 0) {
+                                    scrimDrawables[view]?.alpha = recentScrimAlpha
+                                }
+                                return@hookBefore
+                            }
+                        }
+                        if (isRecentScrimHost(view)) {
+                            // 宿主自身保持透明，遮罩铺在内容根内部最底层。
+                            if (args.isNotEmpty() && args.getOrNull(0) is Drawable) {
+                                args[0] = ColorDrawable(0)
+                            }
+                            view.post { watchRecentScrimHost(view) }
+                            return@hookBefore
+                        }
                         if (!shouldTint(view)) {
                             view.post {
-                                if (activeThemeId.isNotEmpty() && shouldTint(view)) {
+                                if (isThemeActive() && shouldTint(view)) {
                                     convertBackground(view)
                                 }
                             }
@@ -845,7 +1218,11 @@ object ThemeStore : ClickableFeature() {
                         }
                         val drawable = args.getOrNull(0) as? Drawable ?: return@hookBefore
                         val original = drawable.alpha
-                        if (makeBackgroundTranslucent(drawable)) {
+                        val panel = isMiniProgramPanel(view)
+                        val dm = view.resources.displayMetrics
+                        val fullPage = view.width.toLong() * view.height >=
+                            dm.widthPixels.toLong() * dm.heightPixels / 2
+                        if (makeBackgroundTranslucent(drawable, allowBitmap = panel, fullPage = fullPage)) {
                             if (!originalBgAlpha.containsKey(view)) {
                                 originalBgAlpha[view] = original
                             }
@@ -859,7 +1236,7 @@ object ThemeStore : ClickableFeature() {
             View::class.reflekt()
                 .firstMethodOrNull { name = "setRenderEffect"; parameterCount = 1 }
                 ?.hookBefore {
-                    if (activeThemeId.isEmpty()) return@hookBefore
+                    if (!isThemeActive()) return@hookBefore
                     val view = thisObject as? View ?: return@hookBefore
                     if (isLauncherContext(view.context)) args[0] = null
                 }
@@ -870,13 +1247,13 @@ object ThemeStore : ClickableFeature() {
                 ImageView::class.reflekt()
                     .firstMethodOrNull { this.name = name; parameterCount = 1 }
                     ?.hookAfter {
-                        if (activeThemeId.isEmpty()) return@hookAfter
+                        if (!isThemeActive()) return@hookAfter
                         val view = thisObject as? ImageView ?: return@hookAfter
                         if (!isLauncherContext(view.context)) return@hookAfter
                         if (!isMiniProgramPanel(view)) return@hookAfter
                         convertBackground(view)
                         view.post {
-                            if (activeThemeId.isNotEmpty() && isMiniProgramPanel(view)) {
+                            if (isThemeActive() && isMiniProgramPanel(view)) {
                                 convertBackground(view)
                             }
                         }
@@ -892,12 +1269,23 @@ object ThemeStore : ClickableFeature() {
                 View::class.reflekt()
                     .firstMethodOrNull { this.name = name; parameterCount = 1 }
                     ?.hookAfter {
-                        if (activeThemeId.isEmpty()) return@hookAfter
+                        if (!isThemeActive()) return@hookAfter
                         val view = thisObject as? View ?: return@hookAfter
+                        if (!bypassPageBackgroundGuard && view is ViewGroup) {
+                            val pageBg = pageBackgroundFor(view)
+                            if (pageBg != null) {
+                                runCatching { view.background = pageBg }
+                                return@hookAfter
+                            }
+                        }
+                        if (isRecentScrimHost(view)) {
+                            view.post { applyRecentScrim(view) }
+                            return@hookAfter
+                        }
                         if (!shouldTint(view)) return@hookAfter
                         convertBackground(view)
                         // 行可能先 bind 后 attach，attach 后再补一次。
-                        view.post { if (activeThemeId.isNotEmpty()) convertBackground(view) }
+                        view.post { if (isThemeActive()) convertBackground(view) }
                     }
             }
         }
@@ -905,15 +1293,17 @@ object ThemeStore : ClickableFeature() {
     }
 
     private fun shouldTint(view: View): Boolean {
+        if (isRecentScrimHost(view)) return false
         if (view is TextView || view is ProgressBar || view is SeekBar || view is CompoundButton) {
             return false
         }
-        if (!isLauncherContext(view.context)) return false
-        // 聊天页是 LauncherUI 里的 Fragment，不能按四个 Tab 的页面处理，
-        // 否则输入栏背景会被压透明、透出壁纸发灰。
         if (isInChatView(view)) return false
-        if (view is ImageView) return isMiniProgramPanel(view)
-        return isInThemedPage(view) || isMiniProgramPanel(view)
+        // 最近页面板内的 View 上下文可能是包装过的 ContextWrapper，不能只认 LauncherUI；
+        // 否则面板内容根上的截图/底色不会被清掉，会盖住主题壁纸和半透明遮罩。
+        if (isMiniProgramPanel(view)) return true
+        if (!isLauncherContext(view.context)) return false
+        if (view is ImageView) return isInThemedPage(view)
+        return isInThemedPage(view)
     }
 
     private fun isInChatView(view: View): Boolean {
@@ -948,12 +1338,15 @@ object ThemeStore : ClickableFeature() {
         var depth = 0
         while (current != null && depth++ < 40) {
             val name = current.javaClass.name
+            // 注意不要只凭 "Recent" 判断：微信「我」页的状态组件类名里也有
+            // RecentStatus（如 RecentStatusView），误判会把状态卡当小程序面板处理，
+            // 把里面的封面 ImageView 隐藏成空白方块。这里只认真正的小程序面板特征。
             if (name.contains("AppBrand") ||
                 name.contains("MultiTask") ||
                 name.contains("TaskBar") ||
                 name.contains("Pulldown") ||
                 name.contains("PullDown") ||
-                name.contains("Recent")
+                (name.contains("Recent") && name.contains("MiniProgram"))
             ) {
                 return true
             }
@@ -966,11 +1359,18 @@ object ThemeStore : ClickableFeature() {
         val panel = isMiniProgramPanel(view)
         val dm = view.resources.displayMetrics
         val screen = dm.widthPixels.toLong() * dm.heightPixels
-        val fullPage = view.width.toLong() * view.height >= screen / 2
+        val fullPage = view.width.toLong() * view.height >= screen / 2 || isFullWidthThinBar(view)
         val bg = view.background
         if (bg != null) {
             val original = bg.alpha
             if (makeBackgroundTranslucent(bg, allowBitmap = panel, fullPage = fullPage)) {
+                if (panel && fullPage && original > 0) {
+                    WeLogger.d(
+                        TAG,
+                        "最近页面板清底：${view.javaClass.simpleName} " +
+                            "bg=${bg.javaClass.simpleName} alpha=$original",
+                    )
+                }
                 if (!originalBgAlpha.containsKey(view)) originalBgAlpha[view] = original
                 appliedBackgrounds[view] = bg
             }
@@ -984,7 +1384,7 @@ object ThemeStore : ClickableFeature() {
             // 面板的"模糊灰"也可能来自前景 Drawable 或 RenderEffect。
             runCatching {
                 val fg = view.foreground
-                if (fg != null) makeBackgroundTranslucent(fg, allowBitmap = true)
+                if (fg != null) makeBackgroundTranslucent(fg, allowBitmap = true, fullPage = fullPage)
             }
             // 大面积 ImageView 是模糊截图底图，隐藏它；小图标不受影响。
             if (view is ImageView && view.drawable is BitmapDrawable) {
@@ -1001,34 +1401,157 @@ object ThemeStore : ClickableFeature() {
                     }
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    view.javaClass.methods
-                        .firstOrNull { it.name == "setRenderEffect" && it.parameterCount == 1 }
-                        ?.invoke(view, null)
-                }
+            setRenderEffectMethod?.let { m ->
+                runCatching { m.invoke(view, null) }
             }
         }
     }
 
     /** 扫一遍 LauncherUI：把已经存在的下拉小程序面板背景也压成半透明。 */
+    /** 下拉最近页的承载容器：在这里铺一层半透明灰，避免白字直接压在壁纸上。 */
+    private fun isRecentScrimHost(view: View): Boolean {
+        val name = view.javaClass.name
+        return name.contains("TaskBarContainer") ||
+            name.contains("AppBrandDesktopContainerView")
+    }
+
+    private fun applyRecentScrim(view: View) {
+        if (!isThemeActive() || !isRecentScrimHost(view)) return
+        updateRecentPanelDim(view)
+    }
+
+    /** 最近页展开时重扫内容：处理打开瞬间才测量成全屏的截图/背景。 */
+    private fun rescanRecentPanel(host: View) {
+        if (!isThemeActive()) return
+        applyRecentScrim(host)
+        val dm = host.resources.displayMetrics
+        val screen = dm.widthPixels.toLong() * dm.heightPixels
+        var visited = 0
+        fun walk(v: View) {
+            if (visited++ > 6000) return
+            if (shouldTint(v)) runCatching { convertBackground(v) }
+            // 全屏位图 ImageView（最近页背景快照）在展开时才完成测量，必须按当前尺寸隐藏。
+            if (v is ImageView && v.width.toLong() * v.height >= screen / 4) {
+                val d = v.drawable
+                if (d is BitmapDrawable && v.imageAlpha != 0) {
+                    if (!originalImageAlpha.containsKey(v)) {
+                        originalImageAlpha[v] = v.imageAlpha
+                    }
+                    runCatching { v.imageAlpha = 0 }
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        if (host is ViewGroup) {
+            for (i in 0 until host.childCount) walk(host.getChildAt(i))
+        }
+    }
+
+    /** 在子树里查找最近页宿主并补挂展开监听（只在尚未挂上时做一次）。 */
+    private fun scanAndWatchRecentHosts(root: View, maxVisited: Int = 4000) {
+        var visited = 0
+        fun walk(v: View, depth: Int) {
+            if (visited++ > maxVisited || depth > 48) return
+            if (isRecentScrimHost(v)) watchRecentScrimHost(v)
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+        }
+        runCatching { walk(root, 0) }
+    }
+
+    private fun watchRecentScrimHost(view: View) {
+        if (recentWatchedHosts.containsKey(view)) {
+            applyRecentScrim(view)
+            return
+        }
+        recentWatchedHosts[view] = true
+        applyRecentScrim(view)
+        val preDraw = ViewTreeObserver.OnPreDrawListener {
+            if (isThemeActive() && view.height > 0) {
+                // 按面板当前位置更新底衬透明度，跟随下拉/回弹动画连续变化。
+                updateRecentPanelDim(view)
+                val visible = recentLoc[1] > -view.height / 2
+                val prev = recentVisibleState[view] ?: false
+                if (visible != prev) {
+                    recentVisibleState[view] = visible
+                    if (visible) {
+                        view.post {
+                            applyRecentScrim(view)
+                            rescanRecentPanel(view)
+                        }
+                    }
+                }
+            }
+            true
+        }
+        fun attachPreDraw(v: View) {
+            // 只在已 attach 后用真实 Window VTO，并记录已注册的 VTO 实例，避免重复挂同一个监听。
+            if (!v.isAttachedToWindow) return
+            val vto = v.viewTreeObserver
+            if (recentPreDrawVto[v] === vto) return
+            recentPreDrawVto[v] = vto
+            runCatching { vto.addOnPreDrawListener(preDraw) }
+        }
+        val globalLayout = ViewTreeObserver.OnGlobalLayoutListener {
+            if (isThemeActive() && view.height > 0) updateRecentPanelDim(view)
+        }
+        attachPreDraw(view)
+        runCatching {
+            view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    attachPreDraw(v)
+                    runCatching { v.viewTreeObserver.addOnGlobalLayoutListener(globalLayout) }
+                    v.post { applyRecentScrim(v) }
+                }
+                override fun onViewDetachedFromWindow(v: View) {
+                    recentPreDrawVto.remove(v)
+                }
+            })
+            view.addOnLayoutChangeListener { v, _, t, _, b, _, ot, _, ob ->
+                if (isThemeActive() && (t != ot || b != ob) && v.height > 0) {
+                    v.post { applyRecentScrim(v) }
+                }
+            }
+        }
+        view.postDelayed({ applyRecentScrim(view) }, 300L)
+        view.postDelayed({ applyRecentScrim(view) }, 1200L)
+    }
+
+    private fun restoreRecentScrims() {
+        recentScrimAlpha = 0
+        // 若某个 Tab 页正被最近页压暗，先还原成正常壁纸。
+        tabWallpapers.keys.toList().forEach { page ->
+            scrimDrawables[page]?.alpha = 0
+            val base = tabWallpapers[page] ?: return@forEach
+            runCatching { if (page.background !== base) page.background = base }
+        }
+        dimTabWallpapers.clear()
+        scrimDrawables.clear()
+        scrimLayers.clear()
+    }
+
     private fun convertPanelBackgrounds(activity: Activity) {
         val decor = activity.window?.decorView as? ViewGroup ?: return
         var visited = 0
         fun walk(v: View, depth: Int) {
-            if (visited++ > 8000 || depth > 40) return
-            if (v.javaClass.name == "com.tencent.mm.ui.FrostedContentView") {
-                runCatching {
-                    v.javaClass.getMethod("setFrostedEnabled", java.lang.Boolean.TYPE)
-                        .invoke(v, false)
-                }
+            if (visited++ > 30000 || depth > 64) return
+            val cn = v.javaClass.name
+            if (cn == "com.tencent.mm.ui.FrostedContentView") {
+                runCatching { setFrostedEnabledMethod?.invoke(v, false) }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    v.javaClass.methods
-                        .firstOrNull { it.name == "setRenderEffect" && it.parameterCount == 1 }
-                        ?.invoke(v, null)
-                }
+            if (cn == "com.tencent.mm.plugin.multitask.ui.bg.DynamicBgContainer" ||
+                cn == "com.tencent.mm.dynamicbackground.view.DynamicBackgroundGLSurfaceView"
+            ) {
+                runCatching { if (v.visibility != View.INVISIBLE) v.visibility = View.INVISIBLE }
+            }
+            if (isRecentScrimHost(v)) {
+                watchRecentScrimHost(v)
+            }
+            setRenderEffectMethod?.let { m ->
+                runCatching { m.invoke(v, null) }
             }
             if (shouldTint(v)) runCatching { convertBackground(v) }
             if (v is ViewGroup) {
@@ -1045,6 +1568,10 @@ object ThemeStore : ClickableFeature() {
     private fun ensureOverlayHooks() {
         if (overlayHooksInstalled) return
         val app = HostApplication ?: return
+        val dynamicBgClasses = arrayOf(
+            "com.tencent.mm.plugin.multitask.ui.bg.DynamicBgContainer",
+            "com.tencent.mm.dynamicbackground.view.DynamicBackgroundGLSurfaceView",
+        )
         for (className in arrayOf(
             "com.tencent.mm.dynamicbackground.view.GradientColorBackgroundView",
             "com.tencent.mm.plugin.taskbar.ui.TaskBarBottomView",
@@ -1056,8 +1583,68 @@ object ThemeStore : ClickableFeature() {
                 clazz.reflekt()
                     .firstMethodOrNull { name = "onDraw"; parameterCount = 1 }
                     ?.hookBefore {
-                        if (activeThemeId.isNotEmpty()) result = null
+                        if (isThemeActive()) result = null
                     }
+            }
+        }
+        // 最近页最底层的动态背景是 GLSurfaceView 自绘的灰/白渐变，不是 View.background，
+        // 也拦不住 onDraw；主题开启时把 DynamicBgContainer 和 GLSurfaceView 压成 INVISIBLE，
+        // 并在微信每次显示它时继续压回去，避免整块动态背景盖住主题壁纸。
+        for (className in dynamicBgClasses) {
+            runCatching {
+                val clazz = Class.forName(className, false, app.classLoader)
+                clazz.reflekt().constructors().forEach { ctor ->
+                    ctor.hookAfter {
+                        if (isThemeActive()) {
+                            (thisObject as? View)?.visibility = View.INVISIBLE
+                        }
+                    }
+                }
+                clazz.reflekt().firstMethodOrNull {
+                    name = "setVisibility"
+                    parameterCount = 1
+                }?.hookBefore {
+                    if (isThemeActive() && args.getOrNull(0) == View.VISIBLE) {
+                        args[0] = View.INVISIBLE
+                    }
+                }
+            }
+        }
+        // 切 Tab 时微信会把已关闭的磨砂层重新打开，造成原皮/模糊一闪；主题页上强制保持关闭。
+        var frostedHookInstalled = false
+        runCatching {
+            val clazz = Class.forName("com.tencent.mm.ui.FrostedContentView", false, app.classLoader)
+            val m = clazz.reflekt().firstMethodOrNull {
+                name = "setFrostedEnabled"
+                parameterCount = 1
+            }
+            m?.hookBefore {
+                if (!isThemeActive()) return@hookBefore
+                val v = thisObject as? View ?: return@hookBefore
+                if (tabWallpapers.containsKey(v) && args.getOrNull(0) == true) {
+                    args[0] = false
+                }
+            }
+            frostedHookInstalled = m != null
+        }
+        WeLogger.d(
+            TAG,
+            "FrostedContentView 磨砂开关 hook：${if (frostedHookInstalled) "已安装" else "未找到方法"}",
+        )
+        // 新绑定的列表项/页面内容在 attach 前还不属于任何主题页，setBackground hook 认不出；
+        // attach 后立刻补一次清底，保证第一帧就是主题风格，不闪原皮。
+        runCatching {
+            View::class.reflekt().firstMethodOrNull {
+                name = "onAttachedToWindow"
+                parameterCount = 0
+            }?.hookAfter {
+                if (!isThemeActive()) return@hookAfter
+                val v = thisObject as? View ?: return@hookAfter
+                // 大部分 View 根本没背景；先做 O(1) 快速排除，避免返回页面时逐个遍历祖先树造成卡顿。
+                if (v.background == null) return@hookAfter
+                if (v is TextView || v is ProgressBar || v is SeekBar || v is CompoundButton) return@hookAfter
+                if (isInChatView(v)) return@hookAfter
+                if (shouldTint(v)) runCatching { convertBackground(v) }
             }
         }
         overlayHooksInstalled = true
@@ -1082,25 +1669,81 @@ object ThemeStore : ClickableFeature() {
                         this.name = name
                         parameterCount = 1
                     }?.hookBefore {
-                        if (activeThemeId.isEmpty()) return@hookBefore
+                        if (!isThemeActive()) return@hookBefore
                         val view = thisObject as? View ?: return@hookBefore
                         if (!isLauncherContext(view.context)) return@hookBefore
                         if (args.getOrNull(0) is Int) args[0] = 0
                     }
                 }
             }
-            // 下拉小程序时会换成 Drawable 背景（灰色遮罩），颜色 setter 拦不到。
+            // 下拉小程序时会换成 Drawable 背景（灰色遮罩/模糊底图），颜色 setter 拦不到。
+            // 8.0.80 还会走 setM*/ByActionBar/ByNavigationBar 系列，全部替换成全透明，
+            // 不能只压到背景透明度滑杆的 alpha——那会留一层灰罩住主题壁纸。
             for (name in BOUNCE_DRAWABLE_SETTERS) {
                 runCatching {
                     clazz.reflekt().firstMethodOrNull {
                         this.name = name
                         parameterCount = 1
                     }?.hookBefore {
-                        if (activeThemeId.isEmpty()) return@hookBefore
+                        if (!isThemeActive()) return@hookBefore
                         val view = thisObject as? View ?: return@hookBefore
                         if (!isLauncherContext(view.context)) return@hookBefore
-                        val drawable = args.getOrNull(0) as? Drawable ?: return@hookBefore
-                        makeBackgroundTranslucent(drawable, allowBitmap = true)
+                        if (args.getOrNull(0) is Drawable) args[0] = ColorDrawable(0)
+                    }
+                }
+            }
+            // 最近页展开可能通过 translationY 完成（不会触发 layout/resume），
+            // 这里在容器位移变化时补扫背景并重铺遮罩。
+            runCatching {
+                View::class.reflekt()
+                    .firstMethodOrNull { name = "setTranslationY"; parameterCount = 1 }
+                    ?.hookAfter {
+                        if (!isThemeActive()) return@hookAfter
+                        val view = thisObject as? View ?: return@hookAfter
+                        if (isRecentScrimHost(view)) {
+                            view.post {
+                                if (isThemeActive() && view.isAttachedToWindow) {
+                                    applyRecentScrim(view)
+                                    rescanRecentPanel(view)
+                                }
+                            }
+                        }
+                    }
+            }
+            // 最近页容器：构造后铺半透明深灰遮罩；随后的布局/背景 setter 还会再兜底。
+            for (className in arrayOf(
+                "com.tencent.mm.plugin.taskbar.ui.TaskBarContainer",
+                "com.tencent.mm.plugin.appbrand.widget.desktop.AppBrandDesktopContainerView",
+            )) {
+                runCatching {
+                    val clazz = Class.forName(className, false, app.classLoader)
+                    var hooked = 0
+                    clazz.reflekt().constructors().forEach { ctor ->
+                        ctor.hookAfter {
+                            val v = thisObject as? View ?: return@hookAfter
+                            watchRecentScrimHost(v)
+                        }
+                        hooked++
+                    }
+                    WeLogger.d(TAG, "最近页容器 hook 已安装：$className($hooked)")
+                }.onFailure {
+                    WeLogger.w(TAG, "最近页容器 hook 安装失败：$className（${it.message}）")
+                }
+            }
+            // WeUIBounceViewV2.b(child, offset) 会把 J/K/L/M 里的 Drawable 直接
+            // setBackground 到滚动子视图 G；即使 setter 被微信换路径绕过，这里每帧兜底清空，
+            // 保证下拉/回弹过程中不会出现一层最近页背景盖在主题壁纸上。
+            runCatching {
+                clazz.reflekt().firstMethodOrNull {
+                    this.name = "b"
+                    parameterCount = 2
+                }?.hookAfter {
+                    if (!isThemeActive()) return@hookAfter
+                    val bounce = thisObject as? View ?: return@hookAfter
+                    if (!isLauncherContext(bounce.context)) return@hookAfter
+                    val child = args.getOrNull(0) as? View ?: return@hookAfter
+                    if (!isRecentScrimHost(child) && child.background != null) {
+                        child.background = null
                     }
                 }
             }
@@ -1163,7 +1806,7 @@ object ThemeStore : ClickableFeature() {
     }
 
     private fun applyChatWallpaperTo(iv: ImageView) {
-        if (activeThemeId.isEmpty()) return
+        if (!isThemeActive()) return
         val theme = currentTheme() ?: return
         val src = wallpaperSource()
         if (!chatBackgrounds.containsKey(iv)) {
@@ -1211,6 +1854,8 @@ object ThemeStore : ClickableFeature() {
             restoreChatBackgrounds()
             wallpaperBitmapPath = null
             wallpaperBitmap = null
+            // 主题商城恢复默认不影响 TabTheme：它仍启用时按它的图片继续铺；否则保持原样。
+            if (isThemeActive()) applyThemeToAllLive()
         } catch (e: Throwable) {
             WeLogger.e(TAG, "restoreDefault 异常", e)
         }
@@ -1243,12 +1888,16 @@ object ThemeStore : ClickableFeature() {
      */
     private fun updateAlphaOnLive(alpha: Float) {
         val bgAlpha = 255 - (alpha.coerceIn(0f, 1f) * 255).toInt().coerceIn(0, 255)
-        tabWallpapers.values.forEach { drawable ->
-            runCatching { drawable.alpha = 255 }
+        tabWallpapers.entries.forEach { (page, drawable) ->
+            val alpha = tabWallpaperAlpha(pageIndexes[page] ?: 0)
+            runCatching { drawable.alpha = alpha }
         }
         appliedBackgrounds.entries.toList().forEach { (view, drawable) ->
             val original = originalBgAlpha[view] ?: 255
-            runCatching { drawable.alpha = minOf(original, bgAlpha) }
+            runCatching {
+                drawable.alpha = if (zeroedBackgrounds.containsKey(drawable)) 0
+                else minOf(original, bgAlpha)
+            }
         }
         chatBackgrounds.keys.forEach { iv ->
             runCatching { iv.imageAlpha = 255 }

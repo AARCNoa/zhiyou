@@ -507,8 +507,6 @@
     <string name="feature_center_profile_card_description">居中「我」界面的资料卡</string>
     <string name="feature_custom_message_bubbles_name">自定义消息气泡</string>
     <string name="feature_custom_message_bubbles_description">自定义聊天中的消息气泡图片和颜色</string>
-    <string name="feature_hide_home_screen_swipe_down_page_name">隐藏主页下滑「最近」页</string>
-    <string name="feature_hide_home_screen_swipe_down_page_description">禁用主页下滑功能</string>
     <string name="feature_hide_me_tab_page_items_name">「我」页面精简</string>
     <string name="feature_hide_me_tab_page_items_description">精简我的页面的部分组件</string>
     <string name="feature_hide_other_devices_banner_name">隐藏其他设备横幅</string>
@@ -566,7 +564,7 @@
     <string name="feature_conversation_aggregation_name">对话归拢</string>
     <string name="feature_conversation_aggregation_description">将多个对话归拢在一个文件夹内\n设置对话头像需同时启用「自定义好友本地头像」</string>
     <string name="feature_conversation_grouping_name">对话分组</string>
-    <string name="feature_conversation_grouping_description">向主页顶部添加 Tab 栏, 将对话分组\n建议同时启用「界面美化/隐藏主页下滑「最近」页」</string>
+    <string name="feature_conversation_grouping_description">向主页顶部添加 Tab 栏, 将对话分组</string>
     <string name="feature_custom_chat_input_bar_placeholder_text_name">自定义输入框占位符文本</string>
     <string name="feature_custom_chat_input_bar_placeholder_text_description">自定义聊天输入框中显示的占位符文本\n统计信息每天自动清除</string>
     <string name="feature_disable_message_collapsing_name">禁用消息折叠</string>
