@@ -160,10 +160,23 @@ object RepostMoments : SwitchFeature(), WeMomentsContextMenuApi.IMenuItemsProvid
             return
         }
 
+        // 一条源动态只转一次：自动转发已经发过、或这次触发是重复的（多锚点 / 连点）都直接跳过。
+        // 不拦的话「自动转发」和手动「一键转发」各发一条，用户看到的就是发两次。
+        val snsTableId = data.snsTableId?.takeIf { it.isNotBlank() }
+        if (snsTableId != null) {
+            if (RepostHistory.contains(snsTableId)) {
+                WeLogger.i(TAG, "quick repost skipped: sns=$snsTableId already forwarded")
+                showToast(activity, "这条动态已经转过了")
+                return
+            }
+            if (!RepostHistory.claim(snsTableId)) return
+        }
+
         showToast(activity, "正在一键转发...")
 
         CoroutineScope(Dispatchers.Main).launch {
             val result = WeMomentsApi.quickRepostEnsuringCached(data)
+            if (result.success && result.sent && snsTableId != null) RepostHistory.mark(snsTableId)
             showToastSuspend(activity, result.message)
         }
     }

@@ -113,7 +113,7 @@ object GroupDigestEntry {
         Thread({
             runCatching { AiOverviewEntryState.initialize() }
             Handler(Looper.getMainLooper()).post { applyEntryVisibility() }
-        }, "overview-source").start()
+        }, "mm-overview").start()
         // 冷启动时模块可能晚于 LauncherUI.onResume 加载，那次 resume 已经错过：
         // 不补这一次，入口要等用户切一次页面才会出现。注册那一刻首页往往还没起来，
         // 所以按秒重试，拿到 LauncherUI 就当作一次 resume。

@@ -66,6 +66,7 @@ import com.AARCNoa.zhiyou.ui.utils.dpToPx
 import com.AARCNoa.zhiyou.ui.utils.statusBarHeight
 import de.robv.android.xposed.XC_MethodHook
 import com.AARCNoa.zhiyou.utils.WeLogger
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.hookBeforeDirectly
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.Serializable
@@ -1514,7 +1515,7 @@ private fun isHomeTabClass(className: String): Boolean {
                     if (!act.isFinishing) Toast.makeText(act, "清空未读失败，请查看日志", Toast.LENGTH_SHORT).show()
                 }
             }
-        }, "mark-all-read").start()
+        }, "mm-read").start()
     }
 
     /** 执行 slot 绑定的功能跳转 */
@@ -2469,15 +2470,15 @@ private fun isHomeTabClass(className: String): Boolean {
         null
     }
 
-    private fun getAvatarCacheFile(act: Activity): File {
-        val dir = File(act.cacheDir, AVATAR_CACHE_DIR)
+    private fun getAvatarCacheFile(): File {
+        val dir = KnownPaths.cacheMediaAvatarDir.toFile()
         if (!dir.exists()) dir.mkdirs()
         return File(dir, "avatar_cache.png")
     }
 
     /** 微信本人头像加载（CDN URL 策略 + 缓存） */
     private fun loadWeChatAvatar(act: Activity): Bitmap? {
-        val cacheFile = getAvatarCacheFile(act)
+        val cacheFile = getAvatarCacheFile()
         if (cacheFile.exists() && cacheFile.length() > 0) {
             try {
                 val bmp = decodeScaledBitmapFile(cacheFile, MAX_AVATAR_SIZE)
@@ -2734,7 +2735,6 @@ private fun isHomeTabClass(className: String): Boolean {
     // ==================== 常量 ====================
     private const val TAG = "HomeSidePanel"
     private const val PREFS_PREFIX = "hsp_"
-    private const val AVATAR_CACHE_DIR = "home_side_panel"
     private const val MAX_AVATAR_SIZE = 192  // 头像仅显示 56dp，按 3x 密度解码，避免原图解码/缓存慢
     private const val DEAD_API_DOMAIN = "03c3.cn"
     private const val DEFAULT_WEATHER_API_URL = "https://wttr.in/{city}?format=j1&lang=zh"

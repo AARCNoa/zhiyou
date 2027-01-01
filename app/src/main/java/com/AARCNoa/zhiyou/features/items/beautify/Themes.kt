@@ -94,7 +94,6 @@ import com.AARCNoa.zhiyou.utils.android.isDarkMode
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.currentHookBridge
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
-import com.AARCNoa.zhiyou.utils.fs.createDirsSafe
 import com.AARCNoa.zhiyou.utils.reflection.any
 import org.json.JSONObject
 import java.io.File
@@ -107,7 +106,7 @@ import kotlin.math.roundToInt
 /**
  * 主题功能 —— 从 cherrywechat_deobf 忠实移植。
  *
- * 目录结构（`moduleData/themes/<主题ID>/`）：
+ * 目录结构（`data/themes/<主题ID>/`）：
  * - `manifest.json`：名称/作者/版本/描述；
  * - `colors.json` / `strings.json`：颜色/字符串键值（键名按场景分组）；
  * - `home/`、`chat/`、`chat/bubbles/`、`chat/emoji_tabs/`、`plus/`、`settings/`、`splash/`：图片。
@@ -129,7 +128,7 @@ object Themes : ClickableFeature(), IResolveDex {
     private const val TAG = "Themes"
 
     /** 与 cherrywechat 一致：主题根目录位于模块数据目录下 */
-    private val THEMES_PATH by lazy { (KnownPaths.moduleData / "themes").createDirsSafe() }
+    private val THEMES_PATH by lazy { KnownPaths.themesDir }
 
     private const val KEY_CURRENT_THEME = "themes_current_id"
 
@@ -1633,6 +1632,29 @@ object Themes : ClickableFeature(), IResolveDex {
         }
     }
 
+    /**
+     * 主题改写聊天页层级前的结构自检。
+     *
+     * 8.0.81 的 `ChattingUILayout` 内部结构不再由我们假设：下面会 `removeView` / `addView`
+     * 把标题栏重新包一层，页面还没装好（从通知/锁屏冷启动）或子结构变了时宁可不改，
+     * 也不能把消息列表和输入框换没（用户反馈：从状态栏点通知进入后整页空白）。
+     */
+    private fun chatThemeLayoutReady(chattingUiLayout: ViewGroup, footer: View?): Boolean {
+        if (footer == null) {
+            WeLogger.d(TAG, "chat footer not found, skip chat theme hooks (children=${chattingUiLayout.childCount})")
+            return false
+        }
+        val firstChild = chattingUiLayout.getChildAt(0) as? ViewGroup
+        if (firstChild == null || firstChild.childCount == 0) {
+            WeLogger.d(
+                TAG,
+                "chat layout child0 unexpected, skip chat theme hooks (children=${chattingUiLayout.childCount})"
+            )
+            return false
+        }
+        return true
+    }
+
     /** P5.d —— ChatHook */
     private fun hookD() {
         // C0838j 19 —— ChattingUIFragment.dealContentView
@@ -1650,6 +1672,8 @@ object Themes : ClickableFeature(), IResolveDex {
                         val chattingUiLayout = contentView.findViewWhich<View> {
                             it.javaClass.name == "com.tencent.mm.pluginsdk.ui.chat.ChattingUILayout"
                         } as ViewGroup? ?: return@hookAfter
+                        val footer = chatFooterFinder()
+                        if (!chatThemeLayoutReady(chattingUiLayout, footer)) return@hookAfter
                         themedDrawable("chat/actionbar/background.png")?.let { d ->
                             val parent = chattingUiLayout.parent as? ViewGroup ?: return@let
                             parent.addView(
@@ -1667,7 +1691,6 @@ object Themes : ClickableFeature(), IResolveDex {
                         // G8(0)
                         firstChild?.post { g8Case0(firstChild, activity) }
                         // H8(1)
-                        val footer = chatFooterFinder()
                         footer?.post { setChatFooterTheme(footer) }
                     }
 
@@ -1697,6 +1720,7 @@ object Themes : ClickableFeature(), IResolveDex {
                         } as ViewGroup?
                         val chatFooter = chatFooterFinder()
                         if (chattingUiLayout != null) {
+                            if (!chatThemeLayoutReady(chattingUiLayout, chatFooter)) return@hookAfter
                             setNullBg(chattingUiLayout)
                             chatFooter?.post { setChatFooterTheme(chatFooter) }
                             val chatChild = chattingUiLayout.getChildAt(0) as? ViewGroup

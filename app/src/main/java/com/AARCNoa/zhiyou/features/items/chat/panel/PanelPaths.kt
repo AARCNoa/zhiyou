@@ -12,10 +12,10 @@ import kotlin.io.path.div
 import kotlin.io.path.isRegularFile
 
 object PanelPaths {
-    val stickerPanelDir: Path by lazy { (KnownPaths.moduleData / "sticker_panel").createDirsSafe() }
-    val voicePanelDir: Path by lazy { (KnownPaths.moduleData / "voice_panel").createDirsSafe() }
+    val stickerPanelDir: Path by lazy { KnownPaths.stickerPanelDir }
+    val voicePanelDir: Path by lazy { KnownPaths.voicePanelDir }
     val cloneVoiceDir: Path by lazy { (voicePanelDir / "clone_voices").createDirsSafe() }
-    val panelCacheDir: Path by lazy { (KnownPaths.moduleCache / "panels").createDirsSafe() }
+    val panelCacheDir: Path by lazy { KnownPaths.cachePanelsDir }
     val telegramStickerImportDir: Path by lazy {
         (stickerPanelDir / ".telegram_import").createDirsSafe()
     }

@@ -9,6 +9,7 @@ import com.AARCNoa.zhiyou.activity.TransparentActivity
 import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToastSuspend
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
 import kotlinx.coroutines.Dispatchers
@@ -86,12 +87,13 @@ internal fun exportConfig(context: Context) {
                                 else -> WeLogger.w("WePrefs", "backup skips unsupported value: $key")
                             }
                         }
-                        // 数据文件不属于 WePrefs：聊天分组存在 moduleData/conversation_groups.json，
+                        // 数据文件不属于 WePrefs：聊天分组存在 moduleData/data/<id>.json，
                         // 只打包偏好时，恢复后分组会全部失效；这里连分组一起打包。
+                        // 备份键用不透明 ID，不再写 `__file__conversation_groups.json` 这类功能名。
                         runCatching {
-                            val groupsFile = KnownPaths.moduleData / "conversation_groups.json"
+                            val groupsFile = KnownPaths.dataFile(DataIds.CONVERSATION_GROUPS)
                             if (groupsFile.exists()) {
-                                put("__file__conversation_groups.json", groupsFile.readText())
+                                put("__file__${DataIds.CONVERSATION_GROUPS}.json", groupsFile.readText())
                             }
                         }.onFailure {
                             WeLogger.e("WePrefs", "failed to bundle conversation groups", it)
@@ -132,17 +134,23 @@ internal fun importConfig(context: Context) {
                     val types = jsonObject[TYPE_KEY] as? JsonObject
                     for ((key, element) in jsonObject) {
                         if (key == TYPE_KEY) continue
-                        // 数据文件还原：__file__<name> 是导出时打包的 moduleData 下文件。
-                        // 只接受安全的文件名（防路径穿越），且必须是 .json。
+                        // 数据文件还原：__file__<name> 是导出时打包的 data/ 下文件。
+                        // 旧备份的键是功能名（如 __file__conversation_groups.json），按映射表
+                        // 落到新 data/<id>.json；新备份键本身就是 <id>.json。只接受安全文件名。
                         if (key.startsWith("__file__") && element is JsonPrimitive && element.isString) {
                             val fileName = key.removePrefix("__file__")
+                            val legacyId = DataIds.LEGACY_ROOT_FILES[fileName]
                             val safeName = fileName.matches(Regex("[A-Za-z0-9._-]+")) && fileName.endsWith(".json")
-                            if (!safeName) {
+                            if (legacyId == null && !safeName) {
                                 WeLogger.w("WePrefs", "skip unsafe restore file name: " + fileName)
                                 continue
                             }
                             runCatching {
-                                val target = KnownPaths.moduleData / fileName
+                                val target = if (legacyId != null) {
+                                    KnownPaths.dataFile(legacyId)
+                                } else {
+                                    KnownPaths.dataRoot / fileName
+                                }
                                 target.parent?.toFile()?.mkdirs()
                                 target.writeText(element.content)
                             }.onFailure {

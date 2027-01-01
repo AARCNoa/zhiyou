@@ -106,6 +106,67 @@ fn capture_backtrace(frames: &mut [usize; MAX_FRAMES]) -> usize {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Report token filter (async-signal-safe: no heap, no locks, fixed buffers)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Substrings that must not survive into a written crash report (matched ASCII
+/// case-insensitively). Covers the module package/brand/crate/dirs and the
+/// framework/root/injection tools; mirrors `native_hook::KEYWORDS` and the
+/// module/framework tokens filtered out of `/proc/self/maps`.
+static REPORT_TOKENS: &[&[u8]] = &[
+    b"com.aarcnoa.zhiyou",
+    b"aarcnoa",
+    b"zhiyou",
+    b"wekit",
+    b"dexkit",
+    b"antidetection",
+    b"anti_detection",
+    b"anti-detection",
+    b"wcprobe",
+    b"lsposed",
+    b"lspatch",
+    b"edxposed",
+    b"xposed",
+    b"taichi",
+    b"dreamland",
+    b"weishu",
+    b"generated_proxy",
+    b"lspd",
+    b"riru",
+    b"zygisk",
+    b"magisk",
+    b"apatch",
+    b"kernelsu",
+    b"sukisu",
+    b"data/adb",
+    b"frida",
+    b"dobby",
+    b"sandhook",
+    b"shadowhook",
+    b"wxastore",
+    b"mm_prefs",
+    b"dex_cache",
+    b"n.flag",
+];
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
+
+/// Does this path / symbol / maps line reference something we must not write to disk?
+/// Pure byte scanning so it is safe from the signal handler.
+fn contains_report_token(bytes: &[u8]) -> bool {
+    REPORT_TOKENS
+        .iter()
+        .any(|token| contains_ignore_ascii_case(bytes, token))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Signal-safe writer — no heap, writes directly to an fd
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -219,6 +280,138 @@ fn write_padded_u64(buf: &mut [u8], mut n: u64, width: usize) -> usize {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Memory maps section — line-filtered, signal-safe
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Raw syscalls for the crash handler: libc `open("/proc/self/maps")` would go
+/// through the module's own `my_open` hook, which may take a mutex / build a
+/// memfd copy in a signal context and deadlock the crashing thread.
+#[cfg(target_arch = "aarch64")]
+unsafe fn raw_syscall3(nr: usize, a: usize, b: usize, c: usize) -> isize {
+    let ret: isize;
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            in("x8") nr,
+            inout("x0") a => ret,
+            in("x1") b,
+            in("x2") c,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+unsafe fn raw_open_readonly(path: *const c_char) -> c_int {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // x0 = AT_FDCWD, x1 = path, x2 = O_RDONLY
+        unsafe {
+            raw_syscall3(
+                libc::SYS_openat as usize,
+                libc::AT_FDCWD as isize as usize,
+                path as usize,
+                O_RDONLY as usize,
+            ) as c_int
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unsafe { open(path, O_RDONLY) }
+    }
+}
+
+unsafe fn raw_read(fd: c_int, buf: *mut u8, len: usize) -> isize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { raw_syscall3(libc::SYS_read as usize, fd as usize, buf as usize, len) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unsafe { read(fd, buf.cast::<c_void>(), len) as isize }
+    }
+}
+
+unsafe fn raw_close(fd: c_int) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            raw_syscall3(libc::SYS_close as usize, fd as usize, 0, 0);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        unsafe { close(fd) };
+    }
+}
+
+/// Stream `/proc/self/maps` into the report, dropping every line that contains a
+/// module / framework / root token. Only fixed stack buffers and `read`/`write`
+/// are used (no heap allocation, no locks, no std I/O), so this is safe from the
+/// signal handler. Lines longer than the 1024-byte line buffer are dropped too:
+/// a token could sit past the buffer, so a line is only emitted when its whole
+/// content was inspected.
+///
+/// # Safety
+/// Must only be called from the crash signal handler (uses raw fd syscalls).
+unsafe fn write_memory_maps(w: &Writer) {
+    const MAP_LINE_CAP: usize = 1024;
+    const MAP_CHUNK_CAP: usize = 512;
+
+    let maps_fd = unsafe { raw_open_readonly(c"/proc/self/maps".as_ptr()) };
+    if maps_fd < 0 {
+        return;
+    }
+
+    let mut chunk = [0u8; MAP_CHUNK_CAP];
+    let mut line = [0u8; MAP_LINE_CAP];
+    let mut line_len = 0usize;
+    let mut line_overflow = false;
+    let mut omitted = 0usize;
+
+    loop {
+        let n = unsafe { raw_read(maps_fd, chunk.as_mut_ptr(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        for &byte in &chunk[..n as usize] {
+            if byte == b'\n' {
+                if line_overflow || contains_report_token(&line[..line_len]) {
+                    omitted += 1;
+                } else {
+                    w.bytes(&line[..line_len]);
+                    w.s("\n");
+                }
+                line_len = 0;
+                line_overflow = false;
+            } else if line_len < MAP_LINE_CAP {
+                line[line_len] = byte;
+                line_len += 1;
+            } else {
+                line_overflow = true;
+            }
+        }
+    }
+
+    // Trailing line without '\n' (normally absent; handle it so nothing is lost unfiltered).
+    if line_len > 0 || line_overflow {
+        if line_overflow || contains_report_token(&line[..line_len]) {
+            omitted += 1;
+        } else {
+            w.bytes(&line[..line_len]);
+            w.s("\n");
+        }
+    }
+
+    unsafe { raw_close(maps_fd) };
+    if omitted > 0 {
+        w.s("[filtered ");
+        w.u64_dec(omitted as u64);
+        w.s(" memory map line(s)]\n");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Crash log writer — called from the signal handler
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -275,7 +468,7 @@ unsafe fn write_crash_log(sig: c_int, info: *mut siginfo_t, ctx: *mut c_void) {
 
         // ── Header ───────────────────────────────────────────────────────────────
         w.s("========================================\n");
-        w.s("ZhiYou Native Crash Report\n");
+        w.s("Native Crash Report\n");
         w.s("========================================\n\n");
         w.s("Crash Time: ");
         // YYYY-MM-DD HH:MM:SS
@@ -486,9 +679,20 @@ unsafe fn write_crash_log(sig: c_int, info: *mut siginfo_t, ctx: *mut c_void) {
                 w.s(" pc ");
                 w.ptr(frame as *const c_void);
                 w.s("  ");
-                w.bytes(lib);
+                // 模块 / 框架的库路径带包名与目录（.../com.AARCNoa.zhiyou.../libzhiyou_native.so）；
+                // 命中特征串时只写 <lib>，保留 symbol+offset 供定位。
+                if contains_report_token(lib) {
+                    w.s("<lib>");
+                } else {
+                    w.bytes(lib);
+                }
                 w.s(" (");
-                w.bytes(sym);
+                // Rust 符号名可能带 crate 名（wekit_native…）；命中时同样只写 <symbol>。
+                if contains_report_token(sym) {
+                    w.s("<symbol>");
+                } else {
+                    w.bytes(sym);
+                }
                 w.s("+");
                 w.u64_dec(offset as u64);
                 w.s(")\n");
@@ -502,20 +706,10 @@ unsafe fn write_crash_log(sig: c_int, info: *mut siginfo_t, ctx: *mut c_void) {
         }
 
         // ── Memory maps ───────────────────────────────────────────────────────────
+        // 逐行过滤，不再把 /proc/self/maps 原文整段写进报告：含模块 / 框架 / root token 的行丢弃。
         w.s("\n");
         w.sep("Memory Maps");
-        let maps_fd = open(c"/proc/self/maps".as_ptr(), O_RDONLY);
-        if maps_fd >= 0 {
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = read(maps_fd, buf.as_mut_ptr() as *mut c_void, buf.len());
-                if n <= 0 {
-                    break;
-                }
-                w.bytes(&buf[..n as usize]);
-            }
-            close(maps_fd);
-        }
+        write_memory_maps(&w);
 
         // ── Footer ────────────────────────────────────────────────────────────────
         w.s("\n");

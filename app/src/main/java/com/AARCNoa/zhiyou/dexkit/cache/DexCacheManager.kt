@@ -5,8 +5,8 @@ import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
 import com.AARCNoa.zhiyou.features.core.BaseFeature
 import com.AARCNoa.zhiyou.preferences.WePrefs
 import com.AARCNoa.zhiyou.utils.WeLogger
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
-import com.AARCNoa.zhiyou.utils.fs.createDirsSafe
 import org.json.JSONObject
 import java.nio.file.Path
 import kotlin.io.path.deleteIfExists
@@ -26,13 +26,10 @@ object DexCacheManager {
 
     private const val TAG = "DexCacheManager"
 
-    private const val CACHE_DIR_NAME = "dex_cache"
-    private const val CACHE_FILE_SUFFIX = ".json"
     private const val KEY_HOST_VERSION = "host_version"
 
-    private val cacheDir: Path by lazy {
-        (KnownPaths.moduleData / CACHE_DIR_NAME).createDirsSafe()
-    }
+    /** 落盘目录 `cache/dex/`；文件名是不透明 ID（见 [cacheFileName]）。 */
+    private val cacheDir: Path by lazy { KnownPaths.cacheDexDir }
 
     fun init(currentVer: String) {
         val cachedVer = WePrefs.getString(KEY_HOST_VERSION)
@@ -142,8 +139,8 @@ object DexCacheManager {
         }
     }
 
-    fun deleteCache(itemName: String) {
-        getCacheFile(itemName).deleteIfExists()
+    fun deleteCache(item: IResolveDex) {
+        getCacheFile(cacheFileName(item)).deleteIfExists()
     }
 
     fun clearAllCache() {
@@ -154,11 +151,9 @@ object DexCacheManager {
     }
 
     /**
-     * 日志用的简短标识。
+     * 日志用的简短标识；缓存文件名也由它经 [DataIds.dexCache] 哈希得到。
      *
-     * 以前靠 `if (item !is BaseFeature) error(...)` 换来的智能转换直接读 `displayName`；
-     * 那个守卫是多余的（`cacheFileName()` 已经保证同一件事），去掉后改在这里安全取名，
-     * 非 BaseFeature 时也不会抛。
+     * 非 BaseFeature 时退回类名，不会抛。
      */
     private fun IResolveDex.cacheLabel(): String =
         (this as? BaseFeature)?.displayName ?: javaClass.simpleName
@@ -167,11 +162,15 @@ object DexCacheManager {
 
     private val META_KEYS = setOf("methodHash", "timestamp")
 
+    /**
+     * 缓存文件名 = `sha256("zy:dex:" + cacheLabel)` 前 12 位。
+     *
+     * 旧版直接用功能名（中文）做文件名；内容仍是明文描述符，只是不能再从文件名看出功能。
+     */
     private fun cacheFileName(item: IResolveDex): String =
-        (item as? BaseFeature)?.name ?: error("item is not BaseFeature")
+        DataIds.dexCache(item.cacheLabel())
 
-    private fun getCacheFile(path: String): Path =
-        cacheDir / (path.replace("/", "_") + CACHE_FILE_SUFFIX)
+    private fun getCacheFile(id: String): Path = cacheDir / "$id.json"
 
     /** 仅用于诊断：把某个 item 的缓存绝对路径暴露出来（读不到时用于定位）。 */
     fun cachePathFor(item: IResolveDex): String =

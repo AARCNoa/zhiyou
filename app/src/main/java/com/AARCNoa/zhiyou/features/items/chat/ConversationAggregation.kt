@@ -89,6 +89,7 @@ import com.AARCNoa.zhiyou.ui.content.WeColorField
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.captureOriginalMethod
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.reflection.BString
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
@@ -100,7 +101,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -276,10 +276,10 @@ object ConversationAggregation : ClickableFeature(),
 
     // 归拢配置按账号隔离：每个账号独立配置文件，避免切换账号后
     // 显示其他账号的归拢文件夹（成员存的是该账号的联系人/群聊）。
-    private val legacyFoldersFile by lazy { KnownPaths.moduleData / "chat_folders.json" }
+    private val legacyFoldersFile by lazy { KnownPaths.dataFile(DataIds.CHAT_FOLDERS) }
 
     private fun foldersFileFor(wxid: String?) = if (!wxid.isNullOrBlank()) {
-        KnownPaths.moduleData / "chat_folders_$wxid.json"
+        KnownPaths.accountFoldersFile(wxid)
     } else {
         legacyFoldersFile
     }
@@ -913,7 +913,7 @@ object ConversationAggregation : ClickableFeature(),
     }
 
     private fun startRefreshThread() {
-        val thread = HandlerThread("wekit-folder-refresh").also {
+        val thread = HandlerThread("mm-folder-refresh").also {
             it.start()
             refreshThread = it
         }

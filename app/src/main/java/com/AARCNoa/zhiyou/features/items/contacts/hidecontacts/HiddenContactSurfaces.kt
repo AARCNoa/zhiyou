@@ -254,7 +254,27 @@ internal fun HideContacts.onSurfaceChanged() {
  */
 internal object HiddenContactSurfaceMigration {
 
-    private const val MARKER = "hidden_surface_defaults_v1"
+    /**
+     * 迁移标记改中性短键：旧键名带「hidden_surface」语义，留在 mm_prefs 里等于告诉别人这个
+     * 模块有「隐藏面」功能。旧键读到就搬到新键并删掉，升级用户不会重跑迁移。
+     */
+    private const val MARKER = "m3"
+    private const val LEGACY_MARKER = "hidden_surface_defaults_v1"
+
+    /** 迁移是否已经做过（兼容旧键，并顺手把旧键清掉）。 */
+    private fun markerDone(): Boolean {
+        if (WePrefs.getBoolOrDef(MARKER, false)) {
+            // 新键已就绪但旧键还在（上次升级写到一半中断）：顺手清理。
+            if (WePrefs.containsKey(LEGACY_MARKER)) WePrefs.remove(LEGACY_MARKER)
+            return true
+        }
+        if (WePrefs.getBoolOrDef(LEGACY_MARKER, false)) {
+            WePrefs.putBool(MARKER, true)
+            WePrefs.remove(LEGACY_MARKER)
+            return true
+        }
+        return false
+    }
 
     /** 旧版本 `defaultEnabled = true` 的 12 个面。 */
     private val LEGACY_DEFAULT_ON = listOf(
@@ -280,12 +300,14 @@ internal object HiddenContactSurfaceMigration {
         if (hasHiddenContacts && !WePrefs.containsKey(Preferences.HIDDEN_CONTACTS_MASTER_ENABLED)) {
             Preferences.hiddenContactsMasterEnabled = true
         }
-        if (WePrefs.getBoolOrDef(MARKER, false)) return
+        if (markerDone()) return
         if (hasHiddenContacts) {
             LEGACY_DEFAULT_ON.forEach { surface ->
                 if (!WePrefs.containsKey(surface)) WePrefs.putBool(surface, true)
             }
         }
         WePrefs.putBool(MARKER, true)
+        // 旧键不管是 true 还是残留的 false，都不再留：它的键名本身就暴露功能语义。
+        if (WePrefs.containsKey(LEGACY_MARKER)) WePrefs.remove(LEGACY_MARKER)
     }
 }

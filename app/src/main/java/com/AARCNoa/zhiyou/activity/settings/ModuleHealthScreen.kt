@@ -924,7 +924,45 @@ private fun anchorItem(name: String, className: String, features: List<String>):
 private fun fullAnchorScan(): List<ModuleDiagnostics.Anchor> {
     WeLogger.d("ModuleHealth", "anchor scan for ${FeaturesProvider.ALL_HOOK_ITEMS.size} features")
     runCatching { FeaturesLoader.ensureAllPrepared() }
+    resolvePendingAnchors()
     return ModuleDiagnostics.anchors()
+}
+
+/**
+ * 自检问的是「当前微信版本能不能解析到」，不是「以前解析过没有」。
+ *
+ * 惰性启动下，未开启的功能从不解析锚点；只看缓存会把「没解析过」当成「待适配」。
+ * 体检时对真正没解析、且没被新路径替代 / 没被微信移除的锚点补扫一次：能解析的直接落盘并算可用，
+ * 扫完仍解析不到的才算待适配。
+ */
+private fun resolvePendingAnchors() {
+    val pending = FeaturesProvider.ALL_HOOK_ITEMS
+        .filterIsInstance<IResolveDex>()
+        .filter { item ->
+            val base = item as? BaseFeature
+            if (base?.unavailableReason != null) return@filter false
+            val superseded = base?.supersededAnchors.orEmpty()
+            item.dexDelegates.any { it.isPlaceholder && it.key !in superseded }
+        }
+    if (pending.isEmpty()) return
+    val bridge = runCatching { DexKit }.getOrNull() ?: return
+    var resolvedCount = 0
+    pending.forEach { item ->
+        val scanned = runCatching {
+            item.resolveAllDex(bridge)
+            DexCacheManager.saveItemCache(item)
+        }
+        if (scanned.isSuccess) {
+            resolvedCount++
+            // 已装上的功能拿着旧 descriptor，重装一次 hook 才生效（与「一键修复」同一处理）。
+            val base = item as? BaseFeature
+            if (base?.isActive == true) {
+                runCatching { base.disable(); base.enable() }
+                    .onFailure { WeLogger.w("ModuleHealth", "重新挂载自检已解析功能失败", it) }
+            }
+        }
+    }
+    WeLogger.d("ModuleHealth", "self-check resolved anchors: $resolvedCount/${pending.size} features")
 }
 
 /**

@@ -11,7 +11,6 @@ import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import kotlin.io.path.deleteIfExists
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.writeText
 
@@ -19,7 +18,7 @@ import kotlin.io.path.writeText
 object SafeMode {
 
     private const val TAG = "SafeMode"
-    private val flagFile = KnownPaths.moduleData / "safe_mode.flag"
+    private val flagFile by lazy { KnownPaths.safeModeFlagFile }
 
     val isEnabled: Boolean
         get() = flagFile.exists()

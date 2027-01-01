@@ -319,32 +319,37 @@ object AutoRepostMoments : AutoMomentsBase(),
 
         // 转发没有像点赞那样的持久化状态位, 需自行持久去重, 避免重启后重复转发
         if (snsTableId in handledSnsIds) return
-        if (isAlreadyForwarded(snsTableId)) {
+        if (RepostHistory.contains(snsTableId)) {
             handledSnsIds.add(snsTableId)
             return
         }
         if (!canAttempt(snsTableId)) return
 
         val result = sendWithDelay {
+            // 去重登记与发送要在同一把锁内：原来登记在锁外，两个并发触发都能通过检查，
+            // 先后各发一条（用户看到的就是「发两次」）。
+            if (snsTableId in handledSnsIds || RepostHistory.contains(snsTableId)) {
+                return@sendWithDelay WeMomentsApi.ActionResult(success = true, sent = false, message = "already forwarded")
+            }
             val latestOwner = WeMomentsApi.getOwnerWxId(snsInfo)?.trim().orEmpty()
-            when {
+            val actionResult = when {
                 !isTarget(latestOwner) || latestOwner == WeApi.selfWxId ->
                     WeMomentsApi.ActionResult(success = true, sent = false, message = "target skipped")
 
                 WeMomentsApi.isDeleted(snsInfo) ->
                     WeMomentsApi.ActionResult(success = true, sent = false, message = "deleted/recalled")
 
-                isAlreadyForwarded(snsTableId) ->
-                    WeMomentsApi.ActionResult(success = true, sent = false, message = "already forwarded")
-
                 // 转发前先把图片/视频从 CDN 强制缓存到本地, 避免未点开时转发空白。
                 else -> WeMomentsApi.quickRepostEnsuringCached(snsInfo)
             }
+            if (actionResult.success) {
+                handledSnsIds.add(snsTableId)
+                if (actionResult.sent) RepostHistory.mark(snsTableId)
+            }
+            actionResult
         }
 
         if (result.success) {
-            handledSnsIds.add(snsTableId)
-            if (result.sent) markForwarded(snsTableId)
             WeLogger.i(TAG, "auto-forward $source sent=${result.sent}, owner=$owner, sns=$snsTableId")
         } else {
             val message = "auto-forward $source failed, owner=$owner, sns=$snsTableId, message=${result.message}"
@@ -394,32 +399,12 @@ object AutoRepostMoments : AutoMomentsBase(),
         return if (momentsUseWhitelist) wxId in momentsWhitelist else wxId !in momentsBlacklist
     }
 
-    // 持久化已转发集合, 防止重启后重复转发; 超出上限时丢弃最旧的部分
-    private fun isAlreadyForwarded(snsTableId: String): Boolean = snsTableId in forwardedSnsIds
-
-    @Synchronized
-    private fun markForwarded(snsTableId: String) {
-        val updated = LinkedHashSet(forwardedSnsIds)
-        updated.add(snsTableId)
-        if (updated.size > MAX_FORWARDED_RECORDS) {
-            val overflow = updated.size - MAX_FORWARDED_RECORDS
-            val iterator = updated.iterator()
-            repeat(overflow) {
-                if (iterator.hasNext()) {
-                    iterator.next(); iterator.remove()
-                }
-            }
-        }
-        forwardedSnsIds = updated
-    }
+    // 已转发记录改为手动/自动共用的 RepostHistory（落盘键不变，旧数据照常生效）
 
     private var currentMode by WePrefs.prefOption("moments_auto_forward_mode", MODE_WHEN_SEEN)
     private var actionDelayMs by WePrefs.prefOption("moments_auto_forward_action_delay_ms", 0L)
-    private var forwardedSnsIds by WePrefs.prefOption("moments_auto_forward_forwarded_ids", emptySet())
 
     private var momentsUseWhitelist by WePrefs.prefOption("moments_auto_forward_use_whitelist", true)
     private var momentsWhitelist by WePrefs.prefOption("moments_auto_forward_whitelist", emptySet())
     private var momentsBlacklist by WePrefs.prefOption("moments_auto_forward_blacklist", emptySet())
-
-    private const val MAX_FORWARDED_RECORDS = 1000
 }

@@ -106,6 +106,28 @@ object ScheduledMessage : ClickableFeature(), OverlayFeature {
     private val activeAlarms = ConcurrentHashMap<String, PendingIntent>()
     private val timerJobs = ConcurrentHashMap<String, Job>()
 
+    /**
+     * 数据布局 v2 迁移：旧 `tmp/sched_*` 附件已搬到 `cache/tmp`，把偏好里记录的旧绝对路径
+     * 同步改前缀；否则历史定时任务发送时会找不到附件。幂等、无网络/无 UI。
+     */
+    fun migrateLegacyAttachmentRoots(oldRoot: String, newRoot: String) {
+        runCatching {
+            val oldPrefix = oldRoot.trimEnd('/') + "/"
+            val newPrefix = newRoot.trimEnd('/') + "/"
+            fun fix(path: String): String =
+                if (path.startsWith(oldPrefix)) newPrefix + path.removePrefix(oldPrefix) else path
+            val current = schedules
+            if (current.isEmpty()) return@runCatching
+            val updated = current.map { cfg ->
+                cfg.copy(
+                    filePath = fix(cfg.filePath),
+                    segments = cfg.segments.map { seg -> seg.copy(filePath = fix(seg.filePath)) },
+                )
+            }
+            if (updated != current) schedules = updated
+        }.onFailure { WeLogger.w(TAG, "migrate legacy attachment roots failed", it) }
+    }
+
     /** 同一触发时刻只处理一次：进程内定时器与 AlarmManager 双源同刻触发时去重。 */
     private val firedSlots = ConcurrentHashMap<String, Boolean>()
 

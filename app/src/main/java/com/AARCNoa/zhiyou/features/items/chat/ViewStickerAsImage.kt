@@ -27,7 +27,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.deleteIfExists
-import kotlin.io.path.div
 import kotlin.io.path.fileSize
 import kotlin.io.path.isRegularFile
 import kotlin.io.path.listDirectoryEntries
@@ -174,7 +173,7 @@ object ViewStickerAsImage : SwitchFeature(), IResolveDex {
         val scale = minOf(1.0, 2048.0 / maxOf(sourceWidth, sourceHeight))
         val outputWidth = (sourceWidth * scale).roundToInt().coerceAtLeast(1)
         val outputHeight = (sourceHeight * scale).roundToInt().coerceAtLeast(1)
-        val directory = KnownPaths.moduleCache / "view-sticker-as-image" / "snapshots"
+        val directory = KnownPaths.cacheSnapDir
         var output: Path? = null
         var bitmap: Bitmap? = null
         return try {

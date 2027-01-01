@@ -100,23 +100,50 @@ const SHADOWHOOK_MODE_UNIQUE: c_int = 1;
 /// The address is already hooked (UNIQUE mode allows exactly one).
 const SHADOWHOOK_ERRNO_HOOK_UNIQUE_DUP: c_int = 16;
 
-// libwechatnormsg 8.0.80 / 3220 arm64 offsets. The library is stripped, so
-// these wrappers have no symbols; the offsets come from the .eh_frame FDE
-// ranges in the 3220 sample. Other builds need their own table.
+// libwechatnormsg arm64 offsets. The library is stripped, so these wrappers
+// have no symbols. Every build (8.0.80/3220, 8.0.81/3240, ...) has its own
+// layout, so keep a table and pick the entry at runtime by checking the first
+// instruction of the openat wrapper (`movz x8, #0x38`). A wrong entry is
+// never hooked — the check fails and we log + skip.
 #[cfg(target_arch = "aarch64")]
-const NORMS_GET_WC_PROBE_API_OFF: usize = 0x376b4;
+struct NormsLayout {
+    /// 构建标识，只用于日志
+    name: &'static str,
+    /// GetWCProbeAPI 导出偏移（没有 phdr 边界时反推 base 用的兜底）
+    probe_api: usize,
+    openat: usize,
+    syscall: usize,
+    readlinkat: usize,
+    fstat: usize,
+    newfstatat: usize,
+    faccessat: usize,
+}
+
 #[cfg(target_arch = "aarch64")]
-const NORMS_OPENAT_WRAPPER_OFF: usize = 0xba86c0;
-#[cfg(target_arch = "aarch64")]
-const NORMS_SYSCALL_WRAPPER_OFF: usize = 0xba8618;
-#[cfg(target_arch = "aarch64")]
-const NORMS_READLINKAT_WRAPPER_OFF: usize = 0xba8708;
-#[cfg(target_arch = "aarch64")]
-const NORMS_FSTAT_WRAPPER_OFF: usize = 0xba6b08;
-#[cfg(target_arch = "aarch64")]
-const NORMS_NEWFSTATAT_WRAPPER_OFF: usize = 0xba86f0;
-#[cfg(target_arch = "aarch64")]
-const NORMS_FACCESSAT_WRAPPER_OFF: usize = 0xba8660;
+const NORMS_LAYOUTS: &[NormsLayout] = &[
+    // 8.0.80 国内 3220 arm64
+    NormsLayout {
+        name: "8.0.80/3220",
+        probe_api: 0x376b4,
+        openat: 0xba86c0,
+        syscall: 0xba8618,
+        readlinkat: 0xba8708,
+        fstat: 0xba6b08,
+        newfstatat: 0xba86f0,
+        faccessat: 0xba8660,
+    },
+    // 8.0.81 国内 3240 arm64
+    NormsLayout {
+        name: "8.0.81/3240",
+        probe_api: 0x430a8,
+        openat: 0xaf3b4c,
+        syscall: 0xaf3aa4,
+        readlinkat: 0xaf3b94,
+        fstat: 0xaf1f68,
+        newfstatat: 0xaf3b7c,
+        faccessat: 0xaf3aec,
+    },
+];
 
 // Syscall numbers used by the fd-level self-check. Android's 32-bit ARM ABI
 // numbers these differently from asm-generic (arm64), and `libc` only exposes
@@ -142,7 +169,7 @@ static NORMS_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 static NORMS_OPENAT_HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// Set when the loaded libwechatnormsg does not match the 3220 arm64 layout.
+/// Set when the loaded libwechatnormsg matches none of the known arm64 layouts.
 /// Stops the 200 ms poll from retrying (and logging) the same mismatch forever.
 static NORMS_VERSION_MISMATCH: AtomicBool = AtomicBool::new(false);
 static SANITIZE_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -236,6 +263,10 @@ static KEYWORDS: &[&[u8]] = &[
     b"riru",
     b"zygisk",
     b"magisk",
+    b"apatch",
+    b"kernelsu",
+    b"sukisu",
+    b"data/adb",
     b"edxp",
     b"substrate",
     b"frida",
@@ -310,7 +341,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Does this path/line/name reference something we must hide?
-fn blob_is_hidden(blob: &[u8]) -> bool {
+pub(crate) fn blob_is_hidden(blob: &[u8]) -> bool {
     for kw in KEYWORDS {
         if contains(blob, kw) {
             return true;
@@ -1343,6 +1374,36 @@ unsafe fn filter_dirents64(buf: *mut c_void, len: usize) -> usize {
     }
 }
 
+/// `/proc/<pid>/fd/<n>` style links. Only these get target sanitization so
+/// ordinary symlink reads (e.g. `/proc/self/exe`) keep their real result.
+fn is_proc_fd_link(path: &[u8]) -> bool {
+    path.starts_with(b"/proc/") && path.windows(4).any(|w| w == b"/fd/")
+}
+
+/// Hide module/framework paths that a `/proc/self/fd/<n>` symlink resolves to.
+///
+/// `aa` enumerates all fds via lstat + readlinkat (8.0.81: `/proc/self/fd`), and
+/// while it currently only compares targets against a fixed needle, future
+/// versions may collect them. Rewriting the returned target to `/dev/null`
+/// keeps the fd usable while removing module paths from the text WeChat sees.
+/// The sanitized procfs memfd paths are already handled by `spoof_readlink`
+/// before the original wrapper is called and never reach here.
+unsafe fn mask_hidden_readlink_target(buf: *mut c_char, n: ssize_t) -> ssize_t {
+    unsafe {
+        if n <= 0 || buf.is_null() {
+            return n;
+        }
+        let target = core::slice::from_raw_parts(buf as *const u8, n as usize);
+        if blob_is_hidden(target) || is_root_probe_path(target) {
+            let repl = b"/dev/null";
+            let len = repl.len().min(n as usize);
+            core::ptr::copy_nonoverlapping(repl.as_ptr(), buf as *mut u8, len);
+            return len as ssize_t;
+        }
+        n
+    }
+}
+
 /// libwechatnormsg's direct-svc `readlinkat` wrapper (`+0xba8708`).
 unsafe extern "C" fn my_normsg_readlinkat(
     dirfd: c_int,
@@ -1351,11 +1412,13 @@ unsafe extern "C" fn my_normsg_readlinkat(
     size: size_t,
 ) -> ssize_t {
     unsafe {
+        let mut check_fd_target = false;
         if ENABLED.load(Ordering::Acquire) && dirfd == libc::AT_FDCWD && !path.is_null() {
             let p = CStr::from_ptr(path).to_bytes();
             if blob_is_hidden(p) || is_root_probe_path(p) {
                 return deny_hidden() as ssize_t;
             }
+            check_fd_target = is_proc_fd_link(p);
             if let Some(n) = spoof_readlink(p, buf, size) {
                 return n;
             }
@@ -1365,7 +1428,11 @@ unsafe extern "C" fn my_normsg_readlinkat(
             return -1;
         }
         let orig: ReadlinkatFn = transmute(addr);
-        orig(dirfd, path, buf, size)
+        let ret = orig(dirfd, path, buf, size);
+        if check_fd_target && ret > 0 {
+            return mask_hidden_readlink_target(buf, ret);
+        }
+        ret
     }
 }
 
@@ -1871,10 +1938,26 @@ unsafe fn install_normsg_openat_hook(probe_sym_addr: usize) {
         if probe_sym_addr == 0 {
             return;
         }
-        // Prefer the phdr base; subtracting a hard-coded symbol offset is only
-        // correct on 3220 and would point into random memory on other builds.
+        // Prefer the phdr base. Only when that is unavailable fall back to
+        // subtracting a known GetWCProbeAPI offset — try every layout and keep
+        // the one that lands on an ELF header, otherwise a wrong offset would
+        // point into random memory on another build.
         let base = match find_normsg_base() {
-            0 => probe_sym_addr.wrapping_sub(NORMS_GET_WC_PROBE_API_OFF),
+            0 => {
+                let mut resolved = 0usize;
+                for layout in NORMS_LAYOUTS {
+                    let candidate = probe_sym_addr.wrapping_sub(layout.probe_api);
+                    if is_elf_base(candidate) {
+                        resolved = candidate;
+                        break;
+                    }
+                }
+                if resolved == 0 {
+                    logw!("anti-detect: normsg base unresolved from GetWCProbeAPI symbol, skip wrapper hooks");
+                    return;
+                }
+                resolved
+            }
             value => value,
         };
         install_normsg_wrapper_hooks(base);
@@ -1979,27 +2062,30 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
         NORMS_BASE.store(base, Ordering::Release);
         NORMS_LIMIT.store(image.end, Ordering::Release);
 
-        // `openat` is the primary read path; if it cannot be hooked, let the poll
-        // retry the whole set on its next tick. Non-3220 builds (e.g. 8.0.79)
-        // end before 0xba86c0, so the bounds check stops before touching unmapped
-        // memory and degrades cleanly instead of crashing the host.
-        if wrapper_first_word(image, NORMS_OPENAT_WRAPPER_OFF) != Some(movz_x8(0x38)) {
+        // `openat` is the primary read path. Pick the layout whose openat
+        // wrapper starts with `movz x8, #0x38`; unknown builds (other WeChat
+        // versions) degrade cleanly instead of touching unmapped memory or
+        // hooking a wrong function entry.
+        let Some(layout) = NORMS_LAYOUTS
+            .iter()
+            .find(|l| wrapper_first_word(image, l.openat) == Some(movz_x8(0x38)))
+        else {
             NORMS_VERSION_MISMATCH.store(true, Ordering::Release);
             logw!(
-                "anti-detect: normsg openat wrapper mismatch at base {:#x} (off {:#x}, image end {:#x}), skip wrapper hooks",
+                "anti-detect: normsg layout unknown at base {:#x} (image end {:#x}), skip wrapper hooks",
                 base,
-                NORMS_OPENAT_WRAPPER_OFF,
                 image.end
             );
             return;
-        }
+        };
+        logi!("anti-detect: normsg layout {} picked", layout.name);
         if NORMS_OPENAT_HOOKED.swap(true, Ordering::AcqRel) {
             return;
         }
 
         if !hook_normsg_wrapper(
             base,
-            NORMS_OPENAT_WRAPPER_OFF,
+            layout.openat,
             "openat",
             my_normsg_openat as *mut c_void,
             &raw mut ORIG_NORMS_OPENAT_RAW,
@@ -2009,11 +2095,11 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
 
         // Generic `syscall(number, ...)` wrapper: covers call sites that don't use
         // the dedicated openat wrapper.
-        match wrapper_first_word(image, NORMS_SYSCALL_WRAPPER_OFF) {
+        match wrapper_first_word(image, layout.syscall) {
             Some(word) if word == MOV_X8_X0 => {
                 hook_normsg_wrapper(
                     base,
-                    NORMS_SYSCALL_WRAPPER_OFF,
+                    layout.syscall,
                     "syscall",
                     my_normsg_syscall as *mut c_void,
                     &raw mut ORIG_NORMS_SYSCALL_RAW,
@@ -2024,11 +2110,11 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
         }
         // `readlinkat("/proc/self/fd/<n>")` on a sanitized memfd: report the
         // original procfs path instead of `/memfd:wk`.
-        match wrapper_first_word(image, NORMS_READLINKAT_WRAPPER_OFF) {
+        match wrapper_first_word(image, layout.readlinkat) {
             Some(word) if word == movz_x8(0x4e) => {
                 hook_normsg_wrapper(
                     base,
-                    NORMS_READLINKAT_WRAPPER_OFF,
+                    layout.readlinkat,
                     "readlinkat",
                     my_normsg_readlinkat as *mut c_void,
                     &raw mut ORIG_NORMS_READLINKAT_RAW,
@@ -2038,11 +2124,11 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
             None => logw!("anti-detect: normsg readlinkat offset outside image, skip"),
         }
         // `fstat(fd)` on a sanitized memfd: return the original procfs stat.
-        match wrapper_first_word(image, NORMS_FSTAT_WRAPPER_OFF) {
+        match wrapper_first_word(image, layout.fstat) {
             Some(word) if word == movz_x8(0x50) => {
                 hook_normsg_wrapper(
                     base,
-                    NORMS_FSTAT_WRAPPER_OFF,
+                    layout.fstat,
                     "fstat",
                     my_normsg_fstat as *mut c_void,
                     &raw mut ORIG_NORMS_FSTAT_RAW,
@@ -2052,11 +2138,11 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
             None => logw!("anti-detect: normsg fstat offset outside image, skip"),
         }
         // `newfstatat("/proc/self/fd/<n>")` on a sanitized memfd.
-        match wrapper_first_word(image, NORMS_NEWFSTATAT_WRAPPER_OFF) {
+        match wrapper_first_word(image, layout.newfstatat) {
             Some(word) if word == movz_x8(0x4f) => {
                 hook_normsg_wrapper(
                     base,
-                    NORMS_NEWFSTATAT_WRAPPER_OFF,
+                    layout.newfstatat,
                     "newfstatat",
                     my_normsg_newfstatat as *mut c_void,
                     &raw mut ORIG_NORMS_NEWFSTATAT_RAW,
@@ -2066,11 +2152,11 @@ unsafe fn install_normsg_wrapper_hooks(base_hint: usize) {
             None => logw!("anti-detect: normsg newfstatat offset outside image, skip"),
         }
         // Module-path existence probes from normsg: return ENOENT.
-        match wrapper_first_word(image, NORMS_FACCESSAT_WRAPPER_OFF) {
+        match wrapper_first_word(image, layout.faccessat) {
             Some(word) if word == movz_x8(0x30) => {
                 hook_normsg_wrapper(
                     base,
-                    NORMS_FACCESSAT_WRAPPER_OFF,
+                    layout.faccessat,
                     "faccessat",
                     my_normsg_faccessat as *mut c_void,
                     &raw mut ORIG_NORMS_FACCESSAT_RAW,
@@ -2305,12 +2391,22 @@ fn install_hooks() -> bool {
 
 /// Path of the on-disk flag that the Java feature writes to request the hooks.
 ///
-/// `KnownPaths.moduleData` moved from `cache/wxastore` to `files/wxastore`.
-/// Try the new location first, then the legacy cache location, so an old
-/// `n.flag` still works after an in-place upgrade.
+/// `KnownPaths.moduleData` moved from `cache/wxastore` to `files/wxastore`;
+/// data-layout v2 moved the flag into `files/wxastore/state/n.flag`.
+///
+/// Try the new location first, then the legacy files/root and cache
+/// locations, so an old `n.flag` still works after an in-place upgrade.
 fn flag_file_path() -> Option<std::path::PathBuf> {
     let pkg = current_package_name()?;
     let base = std::path::Path::new("/storage/emulated/0/Android/data").join(&pkg);
+    let state = base
+        .join("files")
+        .join("wxastore")
+        .join("state")
+        .join("n.flag");
+    if state.exists() {
+        return Some(state);
+    }
     let files = base.join("files").join("wxastore").join("n.flag");
     if files.exists() {
         return Some(files);

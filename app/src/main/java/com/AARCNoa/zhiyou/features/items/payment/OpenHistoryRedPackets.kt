@@ -124,7 +124,7 @@ object OpenHistoryRedPackets : ClickableFeature(), WeContactPrefsScreenApi.ICont
 
             val info = currentRedPacketMap[sendId] ?: return@hookAfter
 
-            thread(name = "OpenHistoryRedPacketThread") {
+            thread(name = "mm-history") {
                 try {
                     val openReq = classOpenLuckyMoney.clazz.createInstance(
                         info.msgType, info.channelId, info.sendId, info.nativeUrl,

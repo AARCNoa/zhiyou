@@ -31,6 +31,7 @@ import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.currentWxId
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import kotlinx.coroutines.CoroutineScope
@@ -38,7 +39,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -86,7 +86,7 @@ object DisplayGroupMemberRealNamesLastChar : ClickableFeature(), IContactInfoPro
 
     private const val PREF_KEY = "real_name_last_char"
 
-    private val cacheFile by lazy { KnownPaths.moduleData / "real_names.json" }
+    private val cacheFile by lazy { KnownPaths.dataFile(DataIds.REAL_NAMES) }
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     /**

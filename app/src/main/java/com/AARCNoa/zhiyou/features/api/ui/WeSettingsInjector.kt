@@ -66,6 +66,25 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
             }
         }
     }
+    // 8.0.81 适配：newtips 接口被 R8 从 `com.tencent.mm.plugin.newtips.model` 迁走（现 `az3.a`），
+    // 旧锚点的 addInterface 过滤会把真目标排除。改用「基类特征串（""/"activity"/"context"/"intent"）
+    // + <init>(AppCompatActivity) + 未混淆的接口方法 getPath()」定位；8.0.81 全 APK 唯一命中 `Llf4/f`。
+    private val classBaseSettingItemV81 by dexClass(allowFailure = true) {
+        matcher {
+            usingEqStrings("", "activity", "context", "intent")
+
+            addMethod {
+                name = "<init>"
+                paramTypes("androidx.appcompat.app.AppCompatActivity")
+            }
+
+            addMethod {
+                name = "getPath"
+                paramCount = 0
+                returnType = "java.lang.String"
+            }
+        }
+    }
     private val classBaseSettingSwitchItem by dexClass(allowFailure = true) {
         matcher {
             usingEqStrings("activity", "context", "itemView", "1", "0")
@@ -117,6 +136,19 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
         }
     }
     private const val TAG = "WeSettingsInjector"
+
+    /** 8.0.81 起设置项基类迁出 newtips.model 接口，旧锚点 0 命中，由 [classBaseSettingItemV81] 覆盖。 */
+    override val supersededAnchors: Map<String, String> = mapOf(
+        "WeSettingsInjector:classBaseSettingItem" to
+                "8.0.81 把 newtips 接口从 com.tencent.mm.plugin.newtips.model 迁到 az3，旧 addInterface 过滤 0 命中，改由 classBaseSettingItemV81 覆盖",
+    )
+
+    /** 设置项基类：8.0.81 优先新锚点，8.0.80 及更早回退旧锚点。 */
+    private val baseSettingItemAvailable: Boolean
+        get() = !classBaseSettingItemV81.isPlaceholder || !classBaseSettingItem.isPlaceholder
+
+    private val baseSettingItemClass: Class<*>
+        get() = (if (!classBaseSettingItemV81.isPlaceholder) classBaseSettingItemV81 else classBaseSettingItem).clazz
 
     /** 注入是一次性的：DexKit 补适配完成后会再调一次，重复安装会在设置列表里加两份。 */
     private var legacyInjectionInstalled = false
@@ -351,16 +383,18 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
         // 锚点没解析全时直接跳过：下面 resolveMethodNames() 会读 .clazz / .method，
         // 占位委托会抛异常，而异常只会被 onEnable 的 runCatching 吞成一条没有堆栈的 W。
         val requiredDelegates = listOf(
-            classSettingItemClassesProvider, classBaseSettingItem, classBaseSettingSwitchItem,
+            classSettingItemClassesProvider, classBaseSettingSwitchItem,
             classSettingLocation, methodSettingGroupAccountInfoGetStringId,
             methodSettingGroupAccountInfoReturns1, methodSettingGroupPersonalInfoGetGroupNameResId,
             methodResourceHelperGetStringById,
         )
-        val unresolved = requiredDelegates.count { it.isPlaceholder }
+        // 基类锚点有新旧两条路径（8.0.81 / ≤8.0.80），任一解析成功即可，算作一项。
+        val unresolved = requiredDelegates.count { it.isPlaceholder } +
+                if (baseSettingItemAvailable) 0 else 1
         if (unresolved > 0) {
             WeLogger.d(
                 TAG,
-                "modern settings 锚点未解析（$unresolved/${requiredDelegates.size}），本轮跳过注入；" +
+                "modern settings 锚点未解析（$unresolved/${requiredDelegates.size + 1}），本轮跳过注入；" +
                     "下次 DexKit 适配完成后自动生效"
             )
             return
@@ -369,7 +403,7 @@ object WeSettingsInjector : ApiFeature(), IResolveDex, WeChatInputBarApi.IInputB
         resolveMethodNames()
 
         val settingsManager = WeChatSettingsManager(
-            classBaseSettingItem.clazz, classBaseSettingSwitchItem.clazz, classSettingLocation.clazz, classSettingItemClassesProvider.clazz,
+            baseSettingItemClass, classBaseSettingSwitchItem.clazz, classSettingLocation.clazz, classSettingItemClassesProvider.clazz,
             BaseSettingPrefUI::class.java, BaseSettingUI::class.java, methodResourceHelperGetStringById.method,
             mGetPageGroupItemClass, mGetLevel, mOnClick, mGetKey, mGetSettingLocation, mGetNameResId, mGetGroupNameResId, mGetSwitchState, mGetSwitchProperty
         )

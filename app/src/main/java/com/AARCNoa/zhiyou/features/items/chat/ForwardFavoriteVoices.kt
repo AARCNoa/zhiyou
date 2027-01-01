@@ -50,12 +50,14 @@ import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.getTopMostActivity
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.coerceToInt
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.decodeFromByteArray
@@ -85,7 +87,7 @@ object ForwardFavoriteVoices : SwitchFeature() {
                 val voiceInfo = favInfo.voiceInfo
 
                 val ctx = thisObject as Activity
-                val voiceFile = resolveFavoriteVoiceFile(voiceInfo, RuntimeConfig.userDataDir)
+                val voiceFile = resolveFavoriteVoiceFile(voiceInfo, RuntimeConfig.userDataDir, ctx)
                 val fallbackDurationMs = voiceInfo.duration.toLong().takeIf { it in 100L..600_000L } ?: 0L
 
                 showComposeDialog(ctx) {
@@ -109,7 +111,7 @@ object ForwardFavoriteVoices : SwitchFeature() {
                         runCatching {
                             // 微信收藏缓存是 SILK 格式，Android MediaPlayer 直接 prepare 会报
                             // "Prepare failed.: status=0x1"；试听前先转成 MP3。
-                            val playable = withContext(Dispatchers.IO) { preparePlayableFavoriteVoice(ctx, source) }
+                            val playable = withContext(Dispatchers.IO) { preparePlayableFavoriteVoice(source) }
                             if (playable.absolutePath != source.absolutePath) previewTemps += playable
                             player.setDataSource(playable.absolutePath)
                             player.prepare()
@@ -188,7 +190,7 @@ object ForwardFavoriteVoices : SwitchFeature() {
                                 var temp: File? = null
                                 val sendFile = runCatching {
                                     if (isDirectWechatVoice(source)) source else {
-                                        prepareSilkForSend(ctx, source).also { temp = it }
+                                        prepareSilkForSend(source).also { temp = it }
                                     }
                                 }.getOrNull()
                                 if (sendFile == null) {
@@ -298,7 +300,7 @@ private fun formatDuration(ms: Long): String {
     return "%d:%02d".format(minutes, seconds)
 }
 
-private val FAVORITE_VOICE_EXTENSIONS = setOf("silk", "amr", "opus", "mp3", "m4a", "aac", "wav", "ogg")
+private val FAVORITE_VOICE_EXTENSIONS = setOf("silk", "amr", "opus", "speex", "mp3", "m4a", "aac", "wav", "ogg")
 
 private fun headerContainsMagic(file: File, magic: String): Boolean {
     val bytes = ByteArray(32)
@@ -317,64 +319,127 @@ private fun isDirectWechatVoice(file: File): Boolean {
     return ext == "silk" || ext == "amr" || isSilkFile(file) || isAmrFile(file)
 }
 
+private fun md5Hex(text: String): String {
+    val digest = MessageDigest.getInstance("MD5").digest(text.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
+}
+
 /**
- * 收藏项的 filePath 可能是旧路径/相对路径，也可能与本地缓存实际落盘位置不一致；
- * 按「原路径 → 缓存桶精确路径 → 缓存桶扫描」依次解析，避免播放缓存已生成却仍提示未缓存。
+ * 收藏语音缓存的可能文件名：<dataId>、<dataId>.<fmt>、md5(md5+dataId)[.fmt]、<md5>[.fmt]。
+ * 8.0.81 实测：缓存文件名基是 dataId（wire 20），扩展名是 dataFmt（wire 16）。
+ */
+private fun favoriteVoiceNames(voiceInfo: FavInfoProto.VoiceInfoProto): List<String> {
+    val dataId = voiceInfo.fileCacheName.trim()
+    val fmt = voiceInfo.fileCacheType.trim().trimStart('.')
+    val md5 = voiceInfo.md5Checksum.trim().lowercase()
+    val names = LinkedHashSet<String>()
+    fun add(base: String) {
+        if (base.isEmpty()) return
+        names += base
+        if (fmt.isNotEmpty()) names += "$base.$fmt"
+    }
+    add(dataId)
+    if (md5.isNotEmpty() && dataId.isNotEmpty()) add(md5Hex(md5 + dataId))
+    add(md5)
+    return names.toList()
+}
+
+/**
+ * 收藏根目录的候选。8.0.81 的根由 xg2.a3.F() 决定（RepairerConfig_FavRootSwitch 默认走 VFS），
+ * VFS 会把账号目录映射到外部存储，所以内路 <dataDir>/MicroMsg/<hash>/favorite 常常是空的。
+ * 先问微信自己拿，拿不到就把内路与外部几个 MicroMsg 目录都列上。
+ */
+private fun favoriteRootCandidates(baseStorageDir: Path, context: Context): List<File> {
+    val roots = LinkedHashSet<File>()
+
+    runCatching {
+        val path = "xg2.a3".toClass().reflekt()
+            .firstMethodOrNull { name = "F"; parameters() }
+            ?.invoke(null) as? String
+        if (!path.isNullOrBlank()) roots += File(path)
+    }.onFailure { WeLogger.d("ForwardFavoriteVoices", "query favorite root failed: ${it.message}") }
+
+    roots += baseStorageDir.resolve("favorite").toFile()
+
+    val externalBases = LinkedHashSet<File>()
+    runCatching {
+        context.getExternalFilesDir(null)?.parentFile?.let { externalBases += File(it, "MicroMsg") }
+    }
+    externalBases += File("/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg")
+    externalBases += File("/storage/emulated/0/tencent/MicroMsg")
+    for (base in externalBases) {
+        if (!base.isDirectory) continue
+        base.listFiles()?.filter { it.isDirectory }?.forEach { account -> roots += File(account, "favorite") }
+    }
+
+    return roots.filter { it.isDirectory && it.canRead() }
+}
+
+private fun matchesFavoriteVoiceName(file: File, dataId: String, names: List<String>): Boolean {
+    if (file.name in names) return true
+    if (dataId.isEmpty()) return false
+    return file.name.startsWith("$dataId.") && file.extension.lowercase() in FAVORITE_VOICE_EXTENSIONS
+}
+
+/**
+ * 收藏项的 filePath 是「源路径」（聊天语音会被清理、收藏录音只对录音有效），不是缓存路径。
+ * 播放后的缓存在 <favorite根>/<hash(dataId)&0xFF>/<dataId>.<fmt>，根目录还可能被映射到外部存储。
+ * 按「源路径 → 精确桶路径 → 数字桶扫描 → favorite 子树按名扫」依次解析，
+ * 避免播放过多次仍提示未缓存。
  */
 private fun resolveFavoriteVoiceFile(
     voiceInfo: FavInfoProto.VoiceInfoProto,
     baseStorageDir: Path,
+    context: Context,
 ): File? {
     val rawPath = voiceInfo.filePath?.trim().orEmpty()
+    val dataId = voiceInfo.fileCacheName.trim()
+    val size = voiceInfo.fileSize
+
+    fun pick(files: List<File>): File? {
+        val usable = files.filter { it.isFile && it.length() > 0L }
+        if (usable.isEmpty()) return null
+        if (size > 0L) usable.firstOrNull { it.length() == size }?.let { return it }
+        return usable.first()
+    }
+
     if (rawPath.isNotEmpty()) {
         val raw = File(rawPath)
-        val candidates = buildList {
-            if (raw.isAbsolute) {
-                add(raw)
-            } else {
-                add(baseStorageDir.resolve(rawPath).toFile())
-                baseStorageDir.parent?.parent?.let { add(it.resolve(rawPath).toFile()) }
-            }
-        }
-        candidates.firstOrNull { it.isFile && it.length() > 0L }?.let { return it }
+        val candidates = if (raw.isAbsolute) listOf(raw) else listOfNotNull(
+            baseStorageDir.resolve(rawPath).toFile(),
+            baseStorageDir.parent?.resolve(rawPath)?.toFile(),
+        )
+        pick(candidates)?.let { return it }
     }
 
-    val cacheName = voiceInfo.fileCacheName.trim().ifEmpty {
-        rawPath.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+    val names = favoriteVoiceNames(voiceInfo)
+    if (names.isEmpty()) return null
+    val roots = favoriteRootCandidates(baseStorageDir, context)
+    if (roots.isEmpty()) return null
+
+    val bucket = dataId.ifEmpty { names.first().substringBefore('.') }.hashCode() and 0xFF
+
+    for (root in roots) {
+        // 1) 精确路径：<根>/<hash&0xFF>/<文件名>
+        pick(names.map { File(root, "$bucket/$it") })?.let { return it }
+
+        // 2) 桶算法可能有差异时，扫全部数字桶目录
+        val buckets = root.listFiles()?.filter { it.isDirectory && it.name.all(Char::isDigit) }.orEmpty()
+        for (dir in buckets) pick(names.map { File(dir, it) })?.let { return it }
+
+        // 3) 兜底：按名字扫 favorite 子树（含 voice/ 这类非数字子目录），深度封顶避免进 music/web 深层
+        val scanned = root.walkTopDown().maxDepth(2)
+            .filter { it.isFile && it.length() > 0L && matchesFavoriteVoiceName(it, dataId, names) }
+            .take(8)
+            .toList()
+        pick(scanned)?.let { return it }
     }
-    if (cacheName.isEmpty()) return null
-
-    val favoriteDir = baseStorageDir.resolve("favorite").toFile()
-    if (!favoriteDir.isDirectory) return null
-    val preferredExt = voiceInfo.fileCacheType.trim().trimStart('.')
-    val bucketDir = File(favoriteDir, (cacheName.hashCode() and 0xFF).toString())
-    findFavoriteVoiceInDir(bucketDir, cacheName, preferredExt)?.let { return it }
-
-    // 兼容不同版本可能使用过的桶算法：在 favorite 下的数字桶目录里按缓存名再找一次。
-    return favoriteDir.listFiles()?.asSequence()
-        ?.filter { it.isDirectory && it != bucketDir && it.name.all(Char::isDigit) }
-        ?.mapNotNull { findFavoriteVoiceInDir(it, cacheName, preferredExt) }
-        ?.firstOrNull()
+    return null
 }
 
-private fun findFavoriteVoiceInDir(dir: File, cacheName: String, preferredExt: String): File? {
-    if (!dir.isDirectory) return null
-    val matches = dir.listFiles()?.filter { file ->
-        file.isFile && file.length() > 0L && (
-            file.name == cacheName ||
-                (file.name.startsWith("$cacheName.") && file.extension.lowercase() in FAVORITE_VOICE_EXTENSIONS)
-            )
-    } ?: return null
-    return matches.sortedWith(
-        compareByDescending<File> { preferredExt.isNotEmpty() && it.extension.equals(preferredExt, true) }
-            .thenByDescending { it.extension.equals("silk", true) }
-            .thenByDescending { it.lastModified() }
-    ).firstOrNull()
-}
-
-private fun preparePlayableFavoriteVoice(context: Context, source: File): File {
+private fun preparePlayableFavoriteVoice(source: File): File {
     if (!isSilkFile(source)) return source
-    val dir = File(context.cacheDir, "favorite-voice").apply { mkdirs() }
+    val dir = KnownPaths.cacheMediaVoiceDir.toFile().apply { mkdirs() }
     val id = UUID.randomUUID().toString()
     val pcm = File(dir, "$id.pcm")
     val mp3 = File(dir, "$id.mp3")
@@ -392,8 +457,8 @@ private fun preparePlayableFavoriteVoice(context: Context, source: File): File {
     }
 }
 
-private fun prepareSilkForSend(context: Context, source: File): File {
-    val dir = File(context.cacheDir, "favorite-voice").apply { mkdirs() }
+private fun prepareSilkForSend(source: File): File {
+    val dir = KnownPaths.cacheMediaVoiceDir.toFile().apply { mkdirs() }
     val out = File(dir, "send-${UUID.randomUUID()}.silk")
     if (!AudioUtils.anyToSilk(source.absolutePath, out.absolutePath) || !out.isFile || out.length() <= 0L) {
         out.delete()

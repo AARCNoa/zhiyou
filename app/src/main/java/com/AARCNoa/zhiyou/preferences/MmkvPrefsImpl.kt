@@ -170,6 +170,11 @@ class MmkvPrefsImpl(name: String) : WePrefs() {
         commit()
     }
 
+    override fun trimStorage() {
+        runCatching { mmkvInstance.trim() }
+            .onFailure { WeLogger.w("MmkvPrefsImpl", "trim storage failed", it) }
+    }
+
     override fun commit(): Boolean = true
     override fun apply() = Unit
     override val isReadOnly: Boolean = false

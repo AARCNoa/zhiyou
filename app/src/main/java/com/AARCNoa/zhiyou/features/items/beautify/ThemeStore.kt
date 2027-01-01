@@ -318,7 +318,7 @@ object ThemeStore : ClickableFeature() {
     // ══════════════════════════════════════════════════════════
     // 素材目录（模块数据镜像）
     // ══════════════════════════════════════════════════════════
-    private val themeStoreDir by lazy { (KnownPaths.moduleData / "theme_store").createDirsSafe() }
+    private val themeStoreDir by lazy { KnownPaths.themeStoreDir }
     private val builtinDir by lazy { (themeStoreDir / "builtin").createDirsSafe() }
 
     /**

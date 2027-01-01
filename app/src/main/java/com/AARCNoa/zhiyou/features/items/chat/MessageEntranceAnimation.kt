@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.View
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.Text
@@ -216,10 +217,10 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
                         BOUNCE_ALL_GAP_MS
             if (!shouldAnimate) return@hookAfter
 
-            // 锁屏点通知进入聊天时，窗口尚未真正展示；此时启动的 ObjectAnimator/Spring
-            // 可能一直停在起点（alpha=0），解锁后整页消息看起来是空白。锁屏状态下直接
-            // 保持可见，等屏幕上真实展示时再不播动画，避免把消息行留在透明态。
-            if (isScreenLocked(itemView)) return@hookAfter
+            // 锁屏点通知、或从状态栏点通知进入聊天时，窗口往往还没真正展示；
+            // 此时启动的 ObjectAnimator/Spring 可能一直停在起点（alpha=0），
+            // 屏幕亮起后整页消息看起来是空白。屏幕锁定或窗口未就绪时都不播，保持可见。
+            if (isScreenLocked(itemView) || !isWindowReady(itemView)) return@hookAfter
 
             if (entranceStyle == STYLE_BOUNCE) {
                 playBounce(itemView)
@@ -252,6 +253,19 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
     }.getOrDefault(false)
 
     /**
+     * 窗口此刻是否真的在屏幕上。
+     *
+     * 锁屏 / 从状态栏点通知进入时，Activity 已创建、消息已绑定，但窗口还没展示
+     * （`windowVisibility != VISIBLE` 或尚未 attach）。这时播动画会停在 alpha=0。
+     */
+    private fun isWindowReady(view: View): Boolean = runCatching {
+        if (!view.isAttachedToWindow) return@runCatching false
+        if (view.windowVisibility != View.VISIBLE) return@runCatching false
+        if (view.rootView.windowVisibility != View.VISIBLE) return@runCatching false
+        true
+    }.getOrDefault(false)
+
+    /**
      * 给正在播放入场动画的消息行加一次「必须可见」兜底。
      * 锁屏/窗口未获得焦点/系统暂停 Choreographer 时动画可能停在 alpha=0；
      * 超时后仍不可见就复位成最终态，避免整页消息保持空白。
@@ -269,6 +283,23 @@ object MessageEntranceAnimation : ClickableFeature(), IResolveDex {
                 resetRow(view)
             }
         }, WATCHDOG_BASE_MS + extraDelayMs)
+        // 窗口重新获得焦点时再兜一次：后台/通知入口的动画可能没跑到终点。
+        runCatching {
+            val root = view.rootView
+            val observer = root.viewTreeObserver
+            if (!observer.isAlive) return@runCatching
+            observer.addOnWindowFocusChangeListener(object : ViewTreeObserver.OnWindowFocusChangeListener {
+                override fun onWindowFocusChanged(hasFocus: Boolean) {
+                    if (!hasFocus) return
+                    runCatching { root.viewTreeObserver.removeOnWindowFocusChangeListener(this) }
+                    if ((animationGenerations[view] ?: 0) != generation) return
+                    if (view.alpha < 0.99f || view.scaleX < 0.99f || view.scaleY < 0.99f) {
+                        WeLogger.w(TAG, "entrance animation unfinished at window focus; restoring row")
+                        resetRow(view)
+                    }
+                }
+            })
+        }
     }
 
     /** 对应 Geek `vh.j`: 取消动画并复位全部 transform */

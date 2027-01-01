@@ -36,8 +36,9 @@ object CrashInfoCollector {
     fun collectCrashInfo(context: Context, throwable: Throwable, crashType: String): String {
         // 崩溃头部信息
 
+        // 头部保持中性：崩溃报告会落在 wxastore/trace，不能带模块品牌/框架 token。
         val sb = "========================================\n" +
-                "知友 Crash Report\n" +
+                "Crash Report\n" +
                 "========================================\n\n" +
                 "Crash Time: " + currentTime + "\n" +
                 "Crash Type: " + crashType + "\n\n" +

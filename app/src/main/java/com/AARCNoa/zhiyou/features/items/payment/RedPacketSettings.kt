@@ -37,13 +37,13 @@ import com.AARCNoa.zhiyou.ui.content.m3.SegmentedColumn
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.Serializable
 import java.util.Calendar
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.random.Random
@@ -55,8 +55,8 @@ internal object RedPacketSettings {
     private val RED_PACKET_KEYWORD_MODES =
         listOf(AutomationKeywordMode.STRING_LIST, AutomationKeywordMode.REGEX)
 
-    private val configFile by lazy { KnownPaths.moduleData / "red_packet_settings.json" }
-    private val legacyGroupMemberFile by lazy { KnownPaths.moduleData / "red_packet_group_members.json" }
+    private val configFile by lazy { KnownPaths.dataFile(DataIds.RED_PACKET_SETTINGS) }
+    private val legacyGroupMemberFile by lazy { KnownPaths.dataFile(DataIds.RED_PACKET_GROUP_MEMBERS) }
 
     @Serializable
     internal enum class ReceiveMode { NETWORK, CLICK }

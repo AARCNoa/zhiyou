@@ -36,6 +36,8 @@ object BlockVoipRingtone : ClickableFeature(), IResolveDex {
     /** `playSoundByName` 是早期入口，现在的铃声由 startRing / sceneSetting / incomingRing 三条覆盖。 */
     override val supersededAnchors: Map<String, String> = mapOf(
         "BlockVoipRingtone:methodPlaySoundByName" to "已废弃的旧入口，实际由 startRing/sceneSetting/incomingRing 覆盖",
+        "BlockVoipRingtone:methodIncomingRing" to
+                "8.0.81 平台起铃入口 ZIDL_HBV 的签名从 (J)V 变为 (J,[B,I,Z)V，由 methodIncomingRing811 覆盖",
     )
 
     // =====================================================================
@@ -65,6 +67,18 @@ object BlockVoipRingtone : ClickableFeature(), IResolveDex {
             name = "ZIDL_HBV"
             declaredClass("com.tencent.mm.plugin.voipmp", StringMatchType.Contains, false)
             paramTypes("long")
+            returnType = "void"
+        }
+    }
+
+    // 8.0.81 适配：平台起铃入口仍是 ZIDL_HBV，但签名从 (J)V 变成 (J,[B,I,Z)V
+    // （多出 username 字节数组、roomType、roomRole），旧的 (J)V 锚点在 8.0.81 全 APK 0 命中。
+    // 方法名 + voipmp 包 + 新签名仍唯一命中 ZIDL_DVO6HrxwB.ZIDL_HBV。
+    private val methodIncomingRing811 by dexMethod(allowFailure = true) {
+        matcher {
+            name = "ZIDL_HBV"
+            declaredClass("com.tencent.mm.plugin.voipmp", StringMatchType.Contains, false)
+            paramTypes("long", "byte[]", "int", "boolean")
             returnType = "void"
         }
     }
@@ -125,10 +139,23 @@ object BlockVoipRingtone : ClickableFeature(), IResolveDex {
             }
         }
 
-        if (!methodIncomingRing.isPlaceholder) {
-            methodIncomingRing.hookBefore { tryBlockIncomingRing(this) }
+        // 路径 3 的新旧锚点：8.0.80 的 ZIDL_HBV(J)V 与 8.0.81 的 (J,[B,I,Z)V。
+        // 两者可能在不同版本同时解析（或重合），按 Method 去重只挂一次。
+        val incomingRingTargets = listOf(
+            "methodIncomingRing" to methodIncomingRing,
+            "methodIncomingRing811" to methodIncomingRing811,
+        )
+        val hookedIncomingRing = mutableSetOf<java.lang.reflect.Method>()
+        for ((name, delegate) in incomingRingTargets) {
+            if (delegate.isPlaceholder) continue
+            val target = runCatching { delegate.method }.getOrNull() ?: continue
+            if (!hookedIncomingRing.add(target)) {
+                WeLogger.d(TAG, "incoming ring anchor 重合，跳过重复 hook（$name → ${target.declaringClass.name}#${target.name}）")
+                continue
+            }
+            target.hookBefore { tryBlockIncomingRing(this) }
             hooked = true
-            WeLogger.d(TAG, "hook enabled: incoming ring player (ZIDL_HBV)")
+            WeLogger.d(TAG, "hook enabled: incoming ring player ($name → ${target.declaringClass.name}#${target.name})")
         }
 
         if (!hooked) {
@@ -183,9 +210,19 @@ object BlockVoipRingtone : ClickableFeature(), IResolveDex {
     }
 
     private fun tryBlockIncomingRing(param: XC_MethodHook.MethodHookParam) {
-        if (disableInCall && canSkip(param)) {
+        // 8.0.81 的 ZIDL_HBV(J,[B,I,Z)V 同时用于呼入/呼出：第 4 个参数 roomRole 为 true 时是呼入
+        // （方法末尾按 !roomRole 写 v36.e.isOutCall，再交给 v36.e.a 播放），按方向套用各自开关。
+        // 旧版 ZIDL_HBV(J)V 没有方向参数，保持「只拦呼入」的旧行为。
+        val roomRole = param.args.getOrNull(3) as? Boolean
+        val shouldBlock = if (roomRole == null) {
+            disableInCall
+        } else {
+            val isOutCall = !roomRole
+            if (isOutCall) disableOutCall else disableInCall
+        }
+        if (shouldBlock && canSkip(param)) {
             param.result = null // void 方法必须置 null，否则触发返回值类型校验异常
-            WeLogger.d(TAG, "blocked incoming ring, method=${param.method.name}")
+            WeLogger.d(TAG, "blocked incoming ring, method=${param.method.name}, roomRole=$roomRole")
         }
     }
 

@@ -8,7 +8,6 @@ import com.AARCNoa.zhiyou.preferences.WePrefs
 import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
-import com.AARCNoa.zhiyou.utils.fs.createDirsSafe
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.div
 import kotlin.io.path.writeText
@@ -34,8 +33,8 @@ object NativeAntiDetection : SwitchFeature() {
         get() = false
 
     private const val TAG = "NativeAntiDetection"
-    private const val FLAG_NAME = KnownPaths.FLAG_NAME
-    private const val KEY_UPGRADE_FORCE_OFF = "anti_detection_upgrade_force_off_v2"
+    private const val KEY_UPGRADE_FORCE_OFF = "m2"
+    private const val LEGACY_KEY_UPGRADE_FORCE_OFF = "anti_detection_upgrade_force_off_v2"
 
     /** 旧版本及验证包写入的常驻标记；新版 native 不再读取它们。 */
     private val legacyFlagNames = KnownPaths.LEGACY_FLAG_NAMES
@@ -44,12 +43,10 @@ object NativeAntiDetection : SwitchFeature() {
      * 兼容旧版本的磁盘标记；native_init 现在无条件安装钩子，标记只表示“曾启用”。
      *
      * 内容必须保持为空：模块 token 通过 [nativeEnable] 的 JNI 参数传入，不再把
-     * 包名/APK/data 路径明文写进 WeChat 自己的缓存目录。路径与 native_hook.rs
-     * 的 flag_file_path() 保持一致（先 files/wxastore，再兼容 cache/wxastore）。
+     * 包名/APK/data 路径明文写进 WeChat 自己的缓存目录。路径固定为
+     * `files/wxastore/state/n.flag`（见 [KnownPaths.flagFile]）。
      */
-    private val flagFile by lazy {
-        KnownPaths.moduleData / FLAG_NAME
-    }
+    private val flagFile by lazy { KnownPaths.flagFile }
 
     /** 立即安装 native 钩子（无需重启微信）；入参为换行分隔的隐藏 token。 */
     private external fun nativeEnable(tokens: String): Boolean
@@ -64,6 +61,7 @@ object NativeAntiDetection : SwitchFeature() {
      * 否则会和紧随其后的 [syncOnStartup] 形成“删了再建”的无意义 IO。
      */
     fun resetAfterUpgradeIfNeeded() {
+        migrateLegacyPrefKey()
         if (WePrefs.getBoolOrFalse(KEY_UPGRADE_FORCE_OFF)) return
 
         // 旧版本独立的两个开关已并入统一入口，清掉历史偏好，避免自检页误报。
@@ -73,7 +71,7 @@ object NativeAntiDetection : SwitchFeature() {
         var flagsCleared = true
         legacyFlagNames.forEach { fileName ->
             runCatching {
-                (KnownPaths.moduleData / fileName).deleteIfExists()
+                (KnownPaths.stateDir / fileName).deleteIfExists()
             }.onFailure {
                 flagsCleared = false
                 WeLogger.e(TAG, "清理旧防检测标记失败：$fileName", it)
@@ -82,6 +80,17 @@ object NativeAntiDetection : SwitchFeature() {
 
         if (flagsCleared) WePrefs.putBool(KEY_UPGRADE_FORCE_OFF, true)
         WeLogger.i(TAG, "覆盖升级迁移：旧防检测标记已清理（flagsCleared=$flagsCleared）")
+    }
+
+    /** 旧键名带功能语义：读到后迁到中性键并删除旧键，避免 mm_prefs 里继续留痕。 */
+    private fun migrateLegacyPrefKey() {
+        runCatching {
+            if (!WePrefs.containsKey(LEGACY_KEY_UPGRADE_FORCE_OFF)) return
+            if (WePrefs.getBoolOrFalse(LEGACY_KEY_UPGRADE_FORCE_OFF)) {
+                WePrefs.putBool(KEY_UPGRADE_FORCE_OFF, true)
+            }
+            WePrefs.remove(LEGACY_KEY_UPGRADE_FORCE_OFF)
+        }
     }
 
     /**
@@ -136,7 +145,7 @@ object NativeAntiDetection : SwitchFeature() {
      * augments with the APK source dir, data dir and native lib dir when the
      * host lets us query them.
      */
-    private fun collectModuleTokens(): List<String> {
+    internal fun collectModuleTokens(): List<String> {
         val tokens = linkedSetOf(PackageNames.MODULE)
 
         runCatching {

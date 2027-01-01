@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.AARCNoa.zhiyou.dexkit.abc.IResolveDex
+import com.AARCNoa.zhiyou.dexkit.dsl.DexConstructorDelegate
 import com.AARCNoa.zhiyou.dexkit.dsl.dexConstructor
 import com.AARCNoa.zhiyou.dexkit.dsl.dexMethod
 import com.AARCNoa.zhiyou.features.api.core.WeApi
@@ -77,6 +78,8 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
      */
     override val supersededAnchors: Map<String, String> = mapOf(
         "AutoAcceptFriendRequests:methodVerifyOkClick" to "只覆盖手动点通过入口，自动接受走另一条链路",
+        "AutoAcceptFriendRequests:ctorVerifyUserAccept" to
+                "8.0.81 起 NetSceneVerifyUser 移出 com.tencent.mm.pluginsdk.model（现 kg5.r3），改由 ctorVerifyUserAcceptV81 覆盖",
     )
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = false }
@@ -113,8 +116,13 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
      * 接受操作的 opcode 改为 MM_VERIFYUSER_VERIFYOK 语义。
      * <init> 内含断言日志 "init MUST use opcode == MM_VERIFYUSER_VERIFYOK"，
      * 以此定位构造器（首参为 opcode）。
+     *
+     * 8.0.81 实测 VERIFYOK 的数值从 1 变为 3：`kg5.r3.<init>` 断言检查 `opcode == 3`
+     * （dg6.a.f 不满足即抛异常），`SayHiWithSnsPermissionUI` 的接受入口也传 3；
+     * 同时 `ch5.a` 里 opcode == 1 已是 MM_VERIFYUSER_ADDCONTACT。
      */
-    private const val OPCODE_VERIFY_ACCEPT = 1 // 8.0.76: MM_VERIFYUSER_VERIFYOK
+    private const val OPCODE_VERIFY_ACCEPT = 1 // 8.0.76~8.0.80: MM_VERIFYUSER_VERIFYOK
+    private const val OPCODE_VERIFY_ACCEPT_V81 = 3 // 8.0.81+: MM_VERIFYUSER_VERIFYOK
 
     // 好友验证接受方法：NetSceneVerifyUser / NetSceneAddFriend 等
     // 在 WeChat 中，接受好友验证的典型方法是 VerifyUserTask 或 NetSceneVerifyUser
@@ -128,9 +136,19 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
 
     // 8.0.76 的 NetSceneVerifyUser 构造器（m3.<init>），用于主动构造"接受"请求
     // 使用内联查找版 dexConstructor（resolveInlineDex 时自动解析）
-    // 解析失败降级为占位符而不是抛错
+    // 解析失败降级为占位符而不是抛错。
+    // 8.0.81 起实现类迁出 com.tencent.mm.pluginsdk.model（现 kg5.r3），旧包过滤 0 命中，
+    // 保留给 8.0.80 及更早版本兜底。
     private val ctorVerifyUserAccept by dexConstructor(allowFailure = true) {
         searchPackages("com.tencent.mm.pluginsdk.model")
+        matcher {
+            usingEqStrings("This NetSceneVerifyUser init MUST use opcode == MM_VERIFYUSER_VERIFYOK")
+        }
+    }
+
+    // 8.0.81 构造器锚点：断言串全 APK 唯一，去掉包名限制后唯一命中
+    // kg5.r3.<init>(int,String,String,int,String,int,List,ci5/ij5)。
+    private val ctorVerifyUserAcceptV81 by dexConstructor(allowFailure = true) {
         matcher {
             usingEqStrings("This NetSceneVerifyUser init MUST use opcode == MM_VERIFYUSER_VERIFYOK")
         }
@@ -140,12 +158,33 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
     // .constructor 会抛 NoSuchMethodException → 自动同意失效）。
     // 改用 DexKit 按字符串直接解析接受入口构造器 <init>（混淆类 p3 的接受入口）。
     // 存为 Executable（兼容 Method / Constructor 两种返回）。
+    // 8.0.81 实测 findMethod(<init>).getMethodInstance() 返回 null（日志 resolved: false），
+    // 构造请求改走上面的 dexConstructor 委托。
     private var ctorVerifyUserAcceptExecutable: java.lang.reflect.Executable? = null
 
-    // 本地 DSL 的 DexConstructorDelegate 未提供 isPlaceholder，用「.constructor 可解析」等价判定
-    // （与 fork 的 !isPlaceholder 语义一致：占位符或未解析时访问 .constructor 会抛异常）
-    private val ctorVerifyUserAcceptReady: Boolean
-        get() = runCatching { ctorVerifyUserAccept.constructor }.isSuccess
+    /** 当前版本可用的接受入口构造器委托：8.0.81 优先新锚点，老版本回退旧锚点。 */
+    private val acceptCtorDelegate: DexConstructorDelegate?
+        get() = when {
+            !ctorVerifyUserAcceptV81.isPlaceholder -> ctorVerifyUserAcceptV81
+            !ctorVerifyUserAccept.isPlaceholder -> ctorVerifyUserAccept
+            else -> null
+        }
+
+    /** 本模块自己构造接受请求时置真：构造器 hook 不再重复发欢迎语（由 onInsert 路径负责）。 */
+    private val selfAcceptConstruction = ThreadLocal.withInitial { false }
+
+    /**
+     * 接受请求的 opcode 候选：先按版本选首选值（8.0.81+ 为 3，8.0.76~8.0.80 为 1），
+     * 其余候选只在首选构造抛异常（版本判断失效或未知版本）时依次兜底。
+     */
+    private fun acceptOpcodeCandidates(): IntArray {
+        val preferred =
+            if (hostVersionAtLeast(8, 0, 81)) OPCODE_VERIFY_ACCEPT_V81 else OPCODE_VERIFY_ACCEPT
+        return intArrayOf(preferred) +
+                listOf(OPCODE_VERIFY_ACCEPT_V81, OPCODE_VERIFY_ACCEPT, 2)
+                    .filter { it != preferred }
+                    .toIntArray()
+    }
 
     // 好友验证页面的 initView — 用于检测用户手动进入验证页面时提取信息
     // 备用：如果 NetScene 方法无法匹配，通过验证页面输入来触发
@@ -224,7 +263,7 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
         WeDatabaseListenerApi.addListener(this)
 
         // 检查 DexKit 方法是否成功解析
-        val verifyUnavailable = methodVerifyAccept.isPlaceholder
+        val verifyUnavailable = methodVerifyAccept.isPlaceholder && acceptCtorDelegate == null
         val verifyOkUnavailable = methodVerifyOkClick.isPlaceholder
 
         if (verifyUnavailable && verifyOkUnavailable) {
@@ -241,10 +280,13 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
         ctorVerifyUserAcceptExecutable?.let { ctor ->
             runCatching {
                 ctor.hookAfter {
+                    if (throwable != null) return@hookAfter
+                    if (selfAcceptConstruction.get() == true) return@hookAfter
                     if (args.size < 3) return@hookAfter
                     if (!masterEnabled) return@hookAfter
                     val opcode = args[0] as? Int ?: return@hookAfter
-                    if (opcode != OPCODE_VERIFY_ACCEPT && opcode != 2) return@hookAfter
+                    // 1 = 8.0.76~8.0.80，2 = 更早，3 = 8.0.81+；构造器断言只让 VERIFYOK 通过。
+                    if (opcode !in 1..3) return@hookAfter
                     val arg1 = (args[1] as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter
                     WeLogger.i(TAG, "friend request accepted via ctor(8.0.77): arg1=$arg1")
                     if (sendWelcome && welcomeText.isNotBlank()) {
@@ -272,16 +314,31 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
         }
 
         runCatching {
-            if (ctorVerifyUserAcceptReady) {
+            // 8.0.81：findMethod(<init>).getMethodInstance() 失败（executable == null），
+            // 改由 ctorVerifyUserAcceptV81 / ctorVerifyUserAccept 委托拿构造器。
+            // executable 已挂过同一构造器时不再重复挂，避免一次接受触发两遍欢迎语。
+            val acceptCtor = if (ctorVerifyUserAcceptExecutable == null) {
+                acceptCtorDelegate?.let { runCatching { it.constructor }.getOrNull() }
+            } else {
+                null
+            }
+            val legacyMethod = if (acceptCtor == null && ctorVerifyUserAcceptExecutable == null) {
+                runCatching { methodVerifyAccept.method }.getOrNull()
+            } else {
+                null
+            }
+            if (acceptCtor != null) {
                 // 8.0.77: NetSceneVerifyUser 混淆为 p3, 接受入口在 <init>(opcode=VERIFYOK), 用构造器 hook
-                ctorVerifyUserAccept.constructor.hookAfter {
+                acceptCtor.hookAfter {
+                    if (throwable != null) return@hookAfter
+                    if (selfAcceptConstruction.get() == true) return@hookAfter
                     // 8.0.76 的 <init>(opcode, userId, ticket, scene, ...) 与旧版
                     // NetSceneVerifyUser 接受方法参数布局不同，先防护再取参。
                     if (args.size < 3) return@hookAfter
                     if (!masterEnabled) return@hookAfter
                     val opcode = args[0] as? Int ?: return@hookAfter
-                    // 8.0.76: MM_VERIFYUSER_VERIFYOK == 1；旧版接受 opcode == 2
-                    if (opcode != OPCODE_VERIFY_ACCEPT && opcode != 2) return@hookAfter
+                    // 8.0.76~8.0.80: MM_VERIFYUSER_VERIFYOK == 1；旧版 == 2；8.0.81+ == 3
+                    if (opcode !in 1..3) return@hookAfter
 
                     // 8.0.76: args[1] = userId(encryptUsername), args[2] = ticket
                     // 旧版: args[1] = verifyContent("v2_encrypt@ticket@scene"), args[2] = verifyScene
@@ -309,13 +366,14 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
                         }
                     }
                 }
-            } else if (!methodVerifyAccept.isPlaceholder) {
-                methodVerifyAccept.hookAfter {
-                    // 旧版入口保留：8.0.76+ 接受 opcode == 1 (MM_VERIFYUSER_VERIFYOK)，旧版 == 2
+            } else if (legacyMethod != null) {
+                legacyMethod.hookAfter {
+                    if (throwable != null) return@hookAfter
+                    // 旧版入口保留：8.0.76~8.0.80 接受 opcode == 1，旧版 == 2，8.0.81+ == 3
                     if (args.size < 3) return@hookAfter
                     if (!masterEnabled) return@hookAfter
                     val opcode = args[0] as? Int ?: return@hookAfter
-                    if (opcode != OPCODE_VERIFY_ACCEPT && opcode != 2) return@hookAfter
+                    if (opcode !in 1..3) return@hookAfter
 
                     val verifyContent = (args[1] as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter
                     val verifyScene = (args[2] as? String)?.takeIf { it.isNotBlank() } ?: return@hookAfter
@@ -338,7 +396,7 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
                         }
                     }
                 }
-            } else {
+            } else if (ctorVerifyUserAcceptExecutable == null) {
                 WeLogger.w(TAG, "methodVerifyAccept not resolved, auto-accept will use database listener fallback")
             }
         }.onFailure { e ->
@@ -435,64 +493,78 @@ object AutoAcceptFriendRequests : ClickableFeature(), IResolveDex,
     }
 
     private fun acceptFriendRequest(encryptUsername: String, ticket: String, scene: String) {
-        // 8.0.77 首选：DexKit 直接解析的接受入口构造器（混淆类 p3.<init>）
-        ctorVerifyUserAcceptExecutable?.let { ctor ->
+        // 8.0.81 首选：dexConstructor 委托解析的接受入口构造器（findMethod(<init>) 路径在 8.0.81 为 null）
+        // 老版本回退到 ctorVerifyUserAcceptExecutable / 旧构造器。
+        val acceptCtor = acceptCtorDelegate?.let { runCatching { it.constructor }.getOrNull() }
+            ?: (ctorVerifyUserAcceptExecutable as? java.lang.reflect.Constructor<*>)
+        if (acceptCtor != null) {
             runCatching {
-                if (ctor is java.lang.reflect.Constructor<*>) {
-                    val netScene = ctor.newInstance(
-                        OPCODE_VERIFY_ACCEPT,
-                        encryptUsername,
-                        ticket,
-                        scene.toIntOrNull() ?: 0,
-                        "",
-                        0,
-                        null,
-                        null,
-                    )
-                    WeNetSceneApi.sendNetScene(netScene)
-                    WeLogger.i(TAG, "8.0.77: verify accept via ctor(p3) sent: encryptUsername=$encryptUsername")
-                    return
-                }
-            }.onFailure { e ->
-                WeLogger.w(TAG, "8.0.77 ctor accept failed, trying legacy path", e)
-            }
-        }
-        // 8.0.76+：构造 NetSceneVerifyUser(<init>) opcode=MM_VERIFYUSER_VERIFYOK，走 NetSceneManager 发送
-        runCatching {
-            if (ctorVerifyUserAcceptReady) {
-                val netScene = ctorVerifyUserAccept.newInstance(
-                    OPCODE_VERIFY_ACCEPT,
-                    encryptUsername,
-                    ticket,
-                    scene.toIntOrNull() ?: 0,
-                    "",
-                    0,
-                    null,
-                    null
-                )
+                val netScene = newAcceptScene(acceptCtor, encryptUsername, ticket, scene)
                 WeNetSceneApi.sendNetScene(netScene)
-                WeLogger.i(TAG, "8.0.76+: verify accept NetScene sent: encryptUsername=$encryptUsername")
+                WeLogger.i(TAG, "verify accept NetScene sent via ctor: encryptUsername=$encryptUsername")
                 return
+            }.onFailure { e ->
+                WeLogger.w(TAG, "accept via ctor failed, trying legacy path", e)
             }
-        }.onFailure { e ->
-            WeLogger.w(TAG, "8.0.76+ accept via ctor failed, trying legacy path", e)
         }
-
-        if (!methodVerifyAccept.isPlaceholder) {
+        // 旧版：methodVerifyAccept 解析为真实方法（不是 <init>）时直接调用（opcode 2）
+        val legacyMethod = runCatching { methodVerifyAccept.method }.getOrNull()
+        if (legacyMethod != null) {
             // 旧版：直接调用接受方法（opcode 2）
-            methodVerifyAccept.method.invoke(
-                null, // static method
-                2, // opcode = accept
-                "v2_$encryptUsername@$ticket@$scene", // verifyContent
-                "", // verifyScene
-                ""  // additional
-            )
+            runCatching {
+                legacyMethod.invoke(
+                    null, // static method
+                    2, // opcode = accept
+                    "v2_$encryptUsername@$ticket@$scene", // verifyContent
+                    "", // verifyScene
+                    ""  // additional
+                )
+            }.onFailure { e ->
+                WeLogger.w(TAG, "legacy accept method invoke failed", e)
+            }
         } else {
             // 回退：通过数据库操作模拟接受
             // 这是简化的实现，实际接受需要调用微信的 NetScene 接口
             WeLogger.w(TAG, "methodVerifyAccept not available, using fallback accept")
             fallbackAccept(encryptUsername, ticket, scene)
         }
+    }
+
+    /**
+     * 用已解析的构造器构造「通过验证」的 NetSceneVerifyUser。
+     *
+     * 首参 opcode 随版本变：8.0.76~8.0.80 为 1，8.0.81+ 为 3，更早为 2。首选值由
+     * [acceptOpcodeCandidates] 按版本给出；只有在首选构造抛异常（版本判断失效/未知版本）
+     * 时才依次尝试其余候选。8.0.81 的构造器对错误 opcode 会直接抛断言异常，不会真的发出请求。
+     * 参数个数同样按构造器 arity 补齐：8.0.81 为 8 参，老版本可能为 6 或 4 参。
+     */
+    private fun newAcceptScene(
+        ctor: java.lang.reflect.Constructor<*>,
+        encryptUsername: String,
+        ticket: String,
+        scene: String,
+    ): Any {
+        val sceneInt = scene.toIntOrNull() ?: 0
+        var lastError: Throwable? = null
+        for (opcode in acceptOpcodeCandidates()) {
+            val args: Array<Any?> = when (ctor.parameterCount) {
+                4 -> arrayOf(opcode, encryptUsername, ticket, sceneInt)
+                6 -> arrayOf(opcode, encryptUsername, ticket, sceneInt, "", 0)
+                else -> arrayOf(opcode, encryptUsername, ticket, sceneInt, "", 0, null, null)
+            }
+            try {
+                selfAcceptConstruction.set(true)
+                try {
+                    return ctor.newInstance(*args)
+                } finally {
+                    selfAcceptConstruction.set(false)
+                }
+            } catch (e: Throwable) {
+                lastError = e
+                WeLogger.d(TAG, "accept ctor rejected opcode=$opcode: ${e.javaClass.simpleName}")
+            }
+        }
+        throw lastError ?: IllegalStateException("no accepted opcode for ${ctor.declaringClass.name}")
     }
 
     private fun fallbackAccept(encryptUsername: String, ticket: String, scene: String) {

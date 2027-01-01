@@ -51,10 +51,10 @@ import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.formatEpoch
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -76,7 +76,7 @@ object CustomDetails : ClickableFeature(), WeMomentsContextMenuApi.IMenuItemsPro
         $$"$userName"
     )
 
-    private val customTextsFile by lazy { KnownPaths.moduleData / "moments_custom_bottom_details.json" }
+    private val customTextsFile by lazy { KnownPaths.dataFile(DataIds.MOMENTS_CUSTOM_BOTTOM_DETAILS) }
 
     // ── 精确时间展示 ────────────────────────────────────────────────────────────
     private var preciseTimeEnabled by prefOption("moments_precise_notify_time", false)

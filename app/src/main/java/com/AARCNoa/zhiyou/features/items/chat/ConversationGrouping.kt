@@ -102,6 +102,7 @@ import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.android.runOnUiThread
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
 import kotlinx.coroutines.Dispatchers
@@ -109,7 +110,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -121,7 +121,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     const val GROUP_PREFIX = "chat_group_"
 
     /**
-     * 分组 id 的历史前缀（旧品牌时期写入 `conversation_groups.json` 的值）。
+     * 分组 id 的历史前缀（旧品牌时期写入分组配置的值）。
      * [loadGroups] 读到旧前缀时会就地改写为新前缀并回写，避免用户已存的分组
      * 被 `isGroupId` 过滤器滤掉（表现为升级后分组全部消失）。
      * 固定的「全部」tab id（`wekit_group_all`）同样以该前缀开头，一并被升级。
@@ -156,7 +156,7 @@ object ConversationGrouping : ClickableFeature(), IResolveDex {
     @Volatile
     private var lastSqlClassification: SqlClassification? = null
 
-    private val groupsFile by lazy { KnownPaths.moduleData / "conversation_groups.json" }
+    private val groupsFile by lazy { KnownPaths.dataFile(DataIds.CONVERSATION_GROUPS) }
 
     @Volatile
     private var groupsCache: List<ChatGroup>? = null

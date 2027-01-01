@@ -62,10 +62,11 @@ class FeatureMeta(
      * 只对 [FeatureKind.SWITCH] / [FeatureKind.CLICKABLE] 有意义；[FeatureKind.API]
      * 默认在启动阶段加载，少数惰性服务由 [FeaturesLoader] 的名单控制。
      *
-     * 注意：构建期拿不到 `defaultEnabled` 的 getter 返回值，但项目内所有覆盖都是
-     * `false`（包括 [com.AARCNoa.zhiyou.features.items.contacts.hidecontacts.HiddenContactSurfaces]），
-     * 所以这里固定按 false 处理。将来若真的需要默认开启，必须同时改这里并在
-     * [FeatureMeta] 里显式登记，否则会「开关默认开、启动却不加载」。
+     * 注意：构建期拿不到 `defaultEnabled` 的 getter 返回值，所以启动阶段无法像
+     * [SwitchFeature.effectiveEnabled] 那样回落 `defaultEnabled`；默认开启项必须在
+     * [DEFAULT_ENABLED] 里按 name 显式登记，否则会「开关默认开、启动却不加载」。
+     * 未登记的覆盖仍按 false 处理（例如 HideModuleFromAppList 声明了 defaultEnabled=true，
+     * 但不在名单里，启动阶段不会加载）。
      */
     fun enabledByPreference(): Boolean {
         if (builtIn) return true
@@ -74,7 +75,20 @@ class FeatureMeta(
         ) {
             return false
         }
-        return WePrefs.getBoolOrDef(name, false)
+        return WePrefs.getBoolOrDef(name, name in DEFAULT_ENABLED)
+    }
+
+    companion object {
+        /**
+         * 启动阶段按「默认开启」处理的功能名（必须与 `@Feature(name = ...)` 完全一致）。
+         *
+         * 只登记确实需要默认开启的能力；用户显式写过偏好时仍以存储值为准。名字同时是
+         * 开关的落库键，改名前先确认迁移策略。
+         */
+        private val DEFAULT_ENABLED: Set<String> = setOf(
+            // RiskScannerReqBufferService 在 :hotpot 上报 Java Root 状态；默认关闭等于裸奔。
+            "风险扫描 Root 伪装",
+        )
     }
 }
 

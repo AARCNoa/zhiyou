@@ -25,9 +25,16 @@ object RiskScannerRootSpoof : SwitchFeature(), IResolveDex {
 
     private const val TAG = "RiskScannerRootSpoof"
 
-    /** 默认关闭。 */
+    /**
+     * 默认开启：RiskScannerReqBufferService 在 `:hotpot` 上报 Java 侧 Root 状态，
+     * 本机 `/system/bin/su` 存在时命中分支即非 0，默认关闭等于裸奔。
+     * 用户显式关过（存储值为 false）仍以用户设置为准。
+     *
+     * 启动阶段能否加载由 `FeatureMeta.DEFAULT_ENABLED` 按 name 登记控制，
+     * 两者（这里与 FeatureMeta）必须同时改。
+     */
     override val defaultEnabled: Boolean
-        get() = false
+        get() = true
 
     override val targetProcessMask: Int
         get() = TargetProcesses.PROC_MAIN or TargetProcesses.PROC_HOTPOT
@@ -39,12 +46,21 @@ object RiskScannerRootSpoof : SwitchFeature(), IResolveDex {
         }
         // 0 = 未发现 Root。原方法只被 RiskScanner 用于生成上报字段，改写无业务副作用。
         methodRiskScannerRoot.hookBefore { result = 0 }
-        WeLogger.i(TAG, "hooked RiskScanner root check -> 0")
+        WeLogger.d(TAG, "hooked RiskScanner root check -> 0")
     }
+
+    /** 开着但锚点没解析出来时，自检页显示「开着但没生效」，避免默认开启后静默失效。 */
+    override fun runtimeIssue(): String? =
+        if (isActive && methodRiskScannerRoot.isPlaceholder) {
+            "RiskScanner Root 锚点未解析，伪装未生效"
+        } else {
+            null
+        }
 
     /**
      * Java 侧 Root 检测：su 文件、`/proc` 进程、setuid 位、debuggerd 等。
-     * 3200 为 `f46/e.a()`、3220 为 `z26/e.a()`；类名/包名混淆，按方法内独有的日志串定位。
+     * 3200 为 `f46/e.a()`、3220 为 `z26/e.a()`、8.0.81 为 `a86/e.a()`；
+     * 类名/包名混淆，按方法内独有的日志串定位。
      * 返回 0 表示环境干净。
      */
     private val methodRiskScannerRoot by dexMethod(allowFailure = true) {

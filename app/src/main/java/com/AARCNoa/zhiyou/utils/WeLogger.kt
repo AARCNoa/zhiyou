@@ -66,7 +66,7 @@ object WeLogger {
      */
     private val writeQueue = ArrayBlockingQueue<WriteTask>(QUEUE_CAPACITY, true)
     private val droppedRecords = AtomicLong()
-    private val writerThread = Thread(::runWriter, "log-writer").apply {
+    private val writerThread = Thread(::runWriter, "mm-io").apply {
         isDaemon = true
         start()
     }
@@ -233,6 +233,12 @@ object WeLogger {
         )
         var w = getOrRotateWriter(time.toLocalDate()) ?: return false
         return runCatching {
+            // 落盘前统一脱敏（tag / 正文 / 异常堆栈）。logcat 在 emit / logChunked 里已按原文输出；
+            // 所有记录（含 logChunked 拆出来的分片）都只经 writeRecord 写文件，所以放这一处即可。
+            // 路径、轮转、队列都不变；脱敏失败时 LogSanitizer 原样返回，不影响落盘。
+            val fileTag = record.tag?.let { sanitizeForFile(it) }
+            val fileMsg = sanitizeForFile(record.msg)
+            val fileStack = record.throwable?.let { sanitizeForFile(Log.getStackTraceString(it)) }
             val text = buildString {
                 append(timestampFmt.format(time))
                 append(' ')
@@ -240,12 +246,12 @@ object WeLogger {
                 append('/')
                 append(TAG)
                 append(' ')
-                append(record.tag)
+                append(fileTag)
                 append(": ")
-                append(record.msg)
-                if (record.throwable != null) {
+                append(fileMsg)
+                if (fileStack != null) {
                     append('\n')
-                    append(Log.getStackTraceString(record.throwable))
+                    append(fileStack)
                 }
             }
             // Bound a single record too: stack traces or generated payloads can otherwise be huge.
@@ -282,6 +288,14 @@ object WeLogger {
             )
         )
     }
+
+    /** 脱敏是尽力而为：任何失败（含首次类初始化异常）都退回原文，不能让日志写不进去。 */
+    private fun sanitizeForFile(text: String): String =
+        try {
+            LogSanitizer.sanitize(text)
+        } catch (_: Throwable) {
+            text
+        }
 
     private fun flushWriter() {
         writer?.runCatching { flush() }

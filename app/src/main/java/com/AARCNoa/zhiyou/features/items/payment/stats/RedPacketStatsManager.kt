@@ -119,7 +119,7 @@ object RedPacketStatsManager {
     data class ExportResult(val success: Boolean, val message: String)
 
     /**
-     * 导出全部记录为文本，写入模块数据目录（应用私有路径，无需存储权限）。
+     * 导出全部记录为文本，写入公开导出目录 `Download/wxastore/`（用户可见、可自行转存）。
      * 捕获 IOException / SecurityException，不崩溃。
      */
     suspend fun exportText(): ExportResult = withContext(Dispatchers.IO) {
@@ -148,7 +148,7 @@ object RedPacketStatsManager {
                 }
             }
 
-            val targetDir = runCatching { KnownPaths.moduleData }
+            val targetDir = runCatching { KnownPaths.downloads }
                 .onFailure { WeLogger.e(TAG, "failed to resolve export directory", it) }
                 .getOrNull() ?: return@withContext ExportResult(false, "导出目录不可用")
 

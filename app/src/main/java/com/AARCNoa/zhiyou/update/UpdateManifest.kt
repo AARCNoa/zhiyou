@@ -19,6 +19,34 @@ data class UpdateManifest(
 )
 
 /**
+ * 落盘的更新缓存（`mm_prefs` 的 `update_manifest`）。
+ *
+ * 不存下载地址：清单里的 `urls` 是 GitHub 仓库直链，写进微信进程的偏好文件等于把模块身份
+ * 留在盘上。这里只留版本信息和「这台设备有没有匹配入口/ABI 的安装包」这一个结论，
+ * 弹窗需要下载线路时由 [UpdateChecker] 现拉清单补上。
+ *
+ * [schema] 是存储格式标记：旧版本把完整清单原文（含 assets/urls）直接存了进来，没有这个字段；
+ * 读到旧值会迁移成本摘要。
+ */
+@Serializable
+internal data class CachedUpdate(
+    val schema: Int = 0,
+    val versionCode: Int = 0,
+    val versionName: String = "",
+    val publishedAt: String = "",
+    val changelog: String = "",
+    /** 拉取清单时，这台设备有匹配当前入口（flavor）与 ABI 的安装包；只存结论，不存地址。 */
+    val downloadable: Boolean = false,
+) {
+    fun toManifest(): UpdateManifest = UpdateManifest(
+        versionCode = versionCode,
+        versionName = versionName,
+        publishedAt = publishedAt,
+        changelog = changelog,
+    )
+}
+
+/**
  * 一个可下载的包。
  *
  * [urls] 是同一个文件的几条线路（直连 + 加速），**顺序不代表优先级**：

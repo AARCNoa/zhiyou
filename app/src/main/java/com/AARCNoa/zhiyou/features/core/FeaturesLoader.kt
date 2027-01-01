@@ -479,7 +479,10 @@ object FeaturesLoader {
             if (us >= 1_000) WeLogger.d(TAG, "  slow startup: $name ${us / 1000.0}ms")
         }
 
-        logUnresolvedDelegates(allDexItems)
+        logUnresolvedDelegates(
+            allDexItems,
+            autoRepairPending = allBrokenItems.isNotEmpty() && !Preferences.noDexResolve && TargetProcesses.isInMain,
+        )
 
         maybeShowStartupToast()
     }
@@ -586,10 +589,10 @@ object FeaturesLoader {
      * 把「DexKit 没找到的方法」按功能汇总成几条日志。
      *
      * 这些 key 对应的 hook 会在 [BaseFeature.hookBefore] / [BaseFeature.hookAfter] 里被静默跳过，
-     * 表现就是「开关是开的但功能没反应」。以前只能把 dex_cache 的 JSON 拉下来逐个比对才能发现，
+     * 表现就是「开关是开的但功能没反应」。以前只能把 cache/dex 的 JSON 拉下来逐个比对才能发现，
      * 现在启动时直接打出来，微信改版后一眼就能看出哪些功能需要重新适配。
      */
-    private fun logUnresolvedDelegates(items: List<IResolveDex>) {
+    private fun logUnresolvedDelegates(items: List<IResolveDex>, autoRepairPending: Boolean = false) {
         val report = items.mapNotNull { item ->
             val missing = item.dexDelegates.filter { it.isPlaceholder }.map { it.key }
             if (missing.isEmpty()) null
@@ -613,7 +616,15 @@ object FeaturesLoader {
         // 真的有待适配的锚点才升级为 W。
         val summary = "DexKit 未解析 $total 个方法（已由新路径替代 $superseded 个，" +
             "实际待适配 $realMissing 个），涉及 ${report.size} 个功能"
-        if (realMissing > 0) WeLogger.w(TAG, summary) else WeLogger.d(TAG, summary)
+        when {
+            realMissing == 0 -> WeLogger.d(TAG, summary)
+            // 首次安装 / 缓存失效：这些还没解析过，后台会自动适配，不能当「待适配」报警。
+            autoRepairPending -> WeLogger.d(
+                TAG,
+                "DexKit 待解析 $realMissing 个方法（缓存未就绪，后台自动适配中），涉及 ${report.size} 个功能",
+            )
+            else -> WeLogger.w(TAG, summary)
+        }
         // 明细只在排查时看，降到 debug：否则每次冷启动会固定刷 1 条汇总 + N 条明细的告警。
         report.forEach { (name, keys) ->
             WeLogger.d(TAG, "  · $name：${keys.joinToString("、")}")
@@ -646,7 +657,7 @@ object FeaturesLoader {
 
             if (cache == null) {
                 WeLogger.w(TAG, "cache missing/corrupt for $path")
-                base?.let { runCatching { DexCacheManager.deleteCache(it.name) } }
+                runCatching { DexCacheManager.deleteCache(item) }
                 brokenItems += item
                 continue
             }

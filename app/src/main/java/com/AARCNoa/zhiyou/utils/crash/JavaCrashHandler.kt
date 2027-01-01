@@ -115,10 +115,20 @@ object JavaCrashHandler : Thread.UncaughtExceptionHandler {
         val name = thread.name
         return thread.isDaemon ||
             name.startsWith("overview-source") ||
+            name.startsWith("mm-overview") ||
             name.startsWith("exit-reason") ||
+            name.startsWith("mm-exit-info") ||
             name.startsWith("audio-transform") ||
+            name.startsWith("mm-audio") ||
             name.startsWith("mark-all-read") ||
+            name.startsWith("mm-read") ||
             name.startsWith("ai-") ||
+            name.startsWith("mm-warm") ||
+            name.startsWith("mm-suggest") ||
+            name.startsWith("mm-batch") ||
+            name.startsWith("mm-history") ||
+            name.startsWith("mm-folder-refresh") ||
+            name.startsWith("mm-io") ||
             name.startsWith("Hchat") ||
             name.startsWith("hchat") ||
             name.startsWith("WeKit") ||

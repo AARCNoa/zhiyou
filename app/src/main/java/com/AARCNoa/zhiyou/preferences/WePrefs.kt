@@ -40,6 +40,9 @@ abstract class WePrefs protected constructor() : SharedPreferences, SharedPrefer
 
     abstract fun putObject(key: String, obj: Any): WePrefs
 
+    /** 压缩底层存储、丢弃已删除键留下的旧字节。默认实现为空。 */
+    open fun trimStorage() {}
+
     fun containsKey(k: String): Boolean {
         return contains(k)
     }

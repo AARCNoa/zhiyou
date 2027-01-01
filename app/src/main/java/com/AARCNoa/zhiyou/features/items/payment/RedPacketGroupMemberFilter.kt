@@ -28,12 +28,12 @@ import com.AARCNoa.zhiyou.ui.content.TextButton
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.Serializable
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -43,12 +43,12 @@ import kotlin.io.path.writeText
  * conversation-level (talker) whitelist/blacklist, group packets are additionally filtered by
  * their *sender* (the group member wxid): each group independently either whitelists (grab only
  * from listed members) or blacklists (grab from everyone but the listed members). Persisted as a
- * nested groupId -> members list in red_packet_group_members.json.
+ * nested groupId -> members list in the opaque data file for `RED_PACKET_GROUP_MEMBERS`.
  */
 object RedPacketGroupMemberFilter {
     private const val TAG = "RedPacketGroupMemberFilter"
 
-    private val configFile by lazy { KnownPaths.moduleData / "red_packet_group_members.json" }
+    private val configFile by lazy { KnownPaths.dataFile(DataIds.RED_PACKET_GROUP_MEMBERS) }
 
     private var cache: List<GroupMemberRule>? = null
 

@@ -11,7 +11,6 @@ import com.AARCNoa.zhiyou.features.core.SwitchFeature
 import com.AARCNoa.zhiyou.utils.TargetProcesses
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
-import com.AARCNoa.zhiyou.utils.fs.createDirsSafe
 import com.AARCNoa.zhiyou.BuildConfig
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -95,8 +94,19 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
 
     // 真正的 SDK 注入点: loadLibFiles 读到的脚本文本在这里被编译/求值。
     // e3.h(f9, jsruntime.t, path, name, version, ctxId, script, i3, b3)
-    private val methodInjectLibScript by dexMethod {
+    // 8.0.81 起实现类被 R8 移出 com.tencent.mm.plugin.appbrand.utils（现 ps1.b3），
+    // 旧锚点的 searchPackages 会把唯一目标过滤掉。保留给 8.0.80 及更早版本兜底。
+    private val methodInjectLibScript by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.appbrand.utils")
+        matcher {
+            usingEqStrings("MicroMsg.JsValidationInjector", "hy: injecting file %s")
+        }
+    }
+
+    // 8.0.81 注入点：去掉包名限制后，两串方法级 AND 全 APK 唯一命中
+    // ps1.b3.h(ca, s, path, name, version, ctxId, script, f3, y2)，参数布局与旧锚点一致
+    // （args[2] = path，args[6] = script）。
+    private val methodInjectLibScriptV81 by dexMethod(allowFailure = true) {
         matcher {
             usingEqStrings("MicroMsg.JsValidationInjector", "hy: injecting file %s")
         }
@@ -133,6 +143,11 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
     /** 命中广告相关事件后, 接下来 30 秒内的所有 bridge 事件都会被打日志。 */
     private val adEventSessionUntil = AtomicLong(0)
 
+    override val supersededAnchors: Map<String, String> = mapOf(
+        "SkipRewardedAds:methodInjectLibScript" to
+                "8.0.81 起 JsValidationInjector 实现类迁出 com.tencent.mm.plugin.appbrand.utils（现 ps1.b3），改由 methodInjectLibScriptV81 覆盖",
+    )
+
     override val targetProcessMask
         get() = TargetProcesses.PROC_MAIN or TargetProcesses.PROC_APPBRAND
 
@@ -165,25 +180,35 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
             }
 
         // 3) 真正的补丁点: e3.h 里的 script 就是即将被编译执行的 SDK 文本。
-        methodInjectLibScript.hookBefore {
-            val path = args.getOrNull(2) as? String ?: return@hookBefore
-            if (!isSdkCandidate(path)) return@hookBefore
-            val script = args.getOrNull(6) as? String ?: return@hookBefore
-            dumpSdkFile(path, script)
-            val report = PatchReport()
-            val patched = patchMbSdk(path, script, report)
-            if (patched != script) {
-                args[6] = patched
-                // 每个 SDK 文件只留一行：命中项 + 体积变化。以前 close-emitter /
-                // shown-reward / close-reward / playable / symbols 各打一条，
-                // 一次小程序启动就是 7 行，日志里 80% 是这里刷出来的。
-                WeLogger.i(
-                    TAG,
-                    "SDK ${path.substringAfterLast('/')} 已注入：${report.summary()} " +
-                        "delta=${patched.length - script.length}",
-                )
-            } else {
-                WeLogger.d(TAG, "SDK ${path.substringAfterLast('/')} 无需改动（${report.summary()}）")
+        //    8.0.81 用新锚点，老版本回退旧锚点；两者命中同一方法时按 Method 去重只挂一次。
+        val injectMethods = listOf(methodInjectLibScriptV81, methodInjectLibScript)
+            .filter { !it.isPlaceholder }
+            .mapNotNull { runCatching { it.method }.getOrNull() }
+            .distinct()
+        if (injectMethods.isEmpty()) {
+            WeLogger.w(TAG, "SDK 注入锚点未解析，跳过脚本补丁")
+        }
+        injectMethods.forEach { injectMethod ->
+            injectMethod.hookBefore {
+                val path = args.getOrNull(2) as? String ?: return@hookBefore
+                if (!isSdkCandidate(path)) return@hookBefore
+                val script = args.getOrNull(6) as? String ?: return@hookBefore
+                dumpSdkFile(path, script)
+                val report = PatchReport()
+                val patched = patchMbSdk(path, script, report)
+                if (patched != script) {
+                    args[6] = patched
+                    // 每个 SDK 文件只留一行：命中项 + 体积变化。以前 close-emitter /
+                    // shown-reward / close-reward / playable / symbols 各打一条，
+                    // 一次小程序启动就是 7 行，日志里 80% 是这里刷出来的。
+                    WeLogger.i(
+                        TAG,
+                        "SDK ${path.substringAfterLast('/')} 已注入：${report.summary()} " +
+                            "delta=${patched.length - script.length}",
+                    )
+                } else {
+                    WeLogger.d(TAG, "SDK ${path.substringAfterLast('/')} 无需改动（${report.summary()}）")
+                }
             }
         }
 
@@ -206,12 +231,12 @@ object SkipRewardedAds : SwitchFeature(), IResolveDex {
     }
 
     private fun dumpSdkFile(path: String, content: String) {
-        // 仅调试包：把即将执行的 SDK 原文落到模块数据目录（/sdcard/Android/data/…/cache/wxastore/sdk_dump），
+        // 仅调试包：把即将执行的 SDK 原文落到模块缓存目录（wxastore/cache/sdk），
         // 用于离线分析广告流程。正式包不写，避免每次冷启动多写 3MB。
         if (!BuildConfig.DEBUG) return
         if (!dumpedNames.add(path)) return
         runCatching {
-            val dir = (KnownPaths.moduleData / "sdk_dump").createDirsSafe()
+            val dir = KnownPaths.cacheSdkDir
             val safeName = path.substringAfterLast('/').ifBlank { path.hashCode().toString() }
             val target = dir / safeName
             target.writeText(content)

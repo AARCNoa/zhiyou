@@ -38,7 +38,9 @@ import coil3.request.allowHardware
 import coil3.request.crossfade
 import dev.ujhhgtg.reflekt.fields
 import dev.ujhhgtg.reflekt.firstField
+import dev.ujhhgtg.reflekt.firstFieldOrNull
 import dev.ujhhgtg.reflekt.firstMethod
+import dev.ujhhgtg.reflekt.firstMethodOrNull
 import dev.ujhhgtg.reflekt.utils.Modifiers
 import dev.ujhhgtg.reflekt.utils.isSubclassOf
 import dev.ujhhgtg.reflekt.utils.makeAccessible
@@ -68,6 +70,7 @@ import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.currentWxId
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.reflection.BString
 import com.AARCNoa.zhiyou.utils.reflection.ClassLoaders
@@ -85,7 +88,6 @@ import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.absolutePathString
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -102,7 +104,19 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private const val VIEW_TAG_CUSTOM_AVATAR = 0x57434156
 
     private const val TAG = "CustomLocalFriendAvatars"
-    private val avatarMapFile = KnownPaths.moduleData / "custom_avatars_map.json"
+    private val avatarMapFile = KnownPaths.dataFile(DataIds.CUSTOM_AVATARS_MAP)
+
+    /**
+     * 8.0.81 锚点漂移：AvatarDrawable 被 R8 从 `com.tencent.mm.feature.avatar` 迁到 `pw.r`，
+     * 且旧锚点里同方法的三串被拆开；旧委托保留给 8.0.80 兜底，新路径见
+     * [classAvatarDrawable811] / [methodFeatureAvatarSimple811]。
+     */
+    override val supersededAnchors: Map<String, String> = mapOf(
+        "CustomLocalFriendAvatars:classAvatarDrawable" to
+                "8.0.81 AvatarDrawable 迁出 feature.avatar 且三串分散到两个方法，由 classAvatarDrawable811 覆盖",
+        "CustomLocalFriendAvatars:methodFeatureAvatarSimple1" to
+                "依赖旧的 classAvatarDrawable，8.0.81 由 methodFeatureAvatarSimple811 覆盖",
+    )
 
     // ji1.s.og, most of com.tencent.mm.feature.avatar.w calls this,
     // e.g. Cg, ig, cg, og, rg
@@ -147,6 +161,18 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
         }
     }
 
+    // 8.0.81 适配：AvatarDrawable 被 R8 迁到 `pw.r`，且 "?access_token=" 被拆进 ik(String,String,String)，
+    // 方法级 AND 下旧的三串不再同方法。改用「同方法两串 + 类内另有方法引用 ?access_token=」定位：
+    // 8.0.81 全 APK 唯一命中 `Lpw/r;`（另一个引用前两串的 `com.tencent.mm.pluginsdk.ui.u` 没有 ?access_token=）。
+    private val classAvatarDrawable811 by dexClass(allowFailure = true) {
+        matcher {
+            usingEqStrings("MicroMsg.AvatarDrawable", "imageView is null")
+            addMethod {
+                usingEqStrings("?access_token=")
+            }
+        }
+    }
+
     // com.tencent.mm.feature.avatar.w.pg; an exception: this doesn't call methodMvvmLoadAvatar
     // 跨版本说明：8.0.76 唯一命中 AvatarDrawable.lj(ImageView,String)V（内部调 View.invalidate）；
     // 8.0.79 已移除该 invalidate 调用，同形状方法变成两个（Bj / yj），旧 addInvoke 条件导致 0 命中。
@@ -155,6 +181,19 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private val methodFeatureAvatarSimple1 by dexMethod(allowMultiple = true, allowFailure = true) {
         matcher {
             declaredClass(classAvatarDrawable.clazz)
+            paramTypes(
+                "android.widget.ImageView",
+                "java.lang.String"
+            )
+            returnType(Void.TYPE)
+        }
+    }
+
+    // 8.0.81 适配：AvatarDrawable（`pw.r`）的 (ImageView,String)V 入口是 Rj / Yj，两个都挂。
+    // 旧委托保留给 8.0.80；若两个委托在某些版本命中同一方法，ensureAvatarHooks 里按 Method 去重。
+    private val methodFeatureAvatarSimple811 by dexMethod(allowMultiple = true, allowFailure = true) {
+        matcher {
+            declaredClass(classAvatarDrawable811.clazz)
             paramTypes(
                 "android.widget.ImageView",
                 "java.lang.String"
@@ -262,8 +301,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     private lateinit var hdGalleryThumbBitmapField: Field
     private lateinit var hdGalleryHdBitmapField: Field
     private lateinit var hdGalleryLoadedField: Field
-    private lateinit var hdGalleryAdapterField: Field
-    private lateinit var hdGallerySetAdapterMethod: Method
+    /** 8.0.81 起适配器是 BaseAdapter、类里没有 setAdapter 声明，允许缺省（只影响刷新适配器）。 */
+    private var hdGalleryAdapterField: Field? = null
+    private var hdGallerySetAdapterMethod: Method? = null
 
     var avatarMap: Map<String, String>
         get() = avatarMapCache ?: loadAvatarMap().also { avatarMapCache = it }
@@ -305,19 +345,23 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             "methodMvvmLoadAvatar1" to methodMvvmLoadAvatar1,
             "methodMvvmLoadAvatar2" to methodMvvmLoadAvatar2,
             "methodFeatureAvatarSimple1" to methodFeatureAvatarSimple1,
+            "methodFeatureAvatarSimple811" to methodFeatureAvatarSimple811,
             "methodPluginsdkLoadAvatar" to methodPluginsdkLoadAvatar
         )
 
+        // 新旧锚点可能解析到同一个 Method（如 8.0.80 上两代 AvatarDrawable 锚点重合），
+        // 按 Method 去重只挂一次，避免同一个入口重复执行头像覆盖。
+        val hookedMethods = mutableSetOf<Method>()
         for ((name, delegate) in hookTargets) {
             if (delegate.isPlaceholder) {
                 WeLogger.w(TAG, "skipping hook $name: method not found (placeholder) in current WeChat version")
                 continue
             }
 
-            // allowMultiple 的委托（如 methodFeatureAvatarSimple1）会把同签名的方法全部返回，
-            // 统一遍历候选逐个 hook，避免只挂上第一个导致部分入口漏改头像。
+            // allowMultiple 的委托（如 methodFeatureAvatarSimple1 / methodFeatureAvatarSimple811）
+            // 会把同签名的方法全部返回，统一遍历候选逐个 hook，避免只挂上第一个导致部分入口漏改头像。
             // 缓存命中时委托只能按描述符回退一条，这里再按该类枚举同签名方法补回其余入口。
-            val targets = if (name == "methodFeatureAvatarSimple1") {
+            val targets = if (name == "methodFeatureAvatarSimple1" || name == "methodFeatureAvatarSimple811") {
                 expandSameSignature(delegate)
             } else {
                 delegate.candidateMethods()
@@ -327,6 +371,10 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
                 continue
             }
             for (target in targets) {
+                if (!hookedMethods.add(target)) {
+                    WeLogger.d(TAG, "hook $name: ${target.name} 已由其它锚点挂载，跳过重复 hook")
+                    continue
+                }
                 try {
                     target.hookBefore {
                         val imageView = args.getOrNull(0) as? ImageView ?: return@hookBefore
@@ -401,8 +449,9 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
     /**
      * 取出该类里所有同签名的方法。
      *
-     * `methodFeatureAvatarSimple1` 的匹配条件就是「AvatarDrawable 类里所有 (ImageView,String)V」，
-     * 不同版本会有一到多个（8.0.76 一个、8.0.79 两个）。DexKit 缓存的 key 只存选中的那一条，
+     * `methodFeatureAvatarSimple1` / `methodFeatureAvatarSimple811` 的匹配条件就是
+     * 「AvatarDrawable 类里所有 (ImageView,String)V」，不同版本会有一到多个
+     * （8.0.76 一个、8.0.79 两个、8.0.81 两个）。DexKit 缓存的 key 只存选中的那一条，
      * 二次启动时 [candidateMethods] 只能回退一条，所以这里按描述符的类再枚举一次补齐。
      */
     private fun expandSameSignature(delegate: DexMethodDelegate): List<Method> {
@@ -567,11 +616,11 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             hdGalleryHdBitmapField.set(gallery, bitmap)
             hdGalleryLoadedField.setBoolean(gallery, true)
             @Suppress("UNCHECKED_CAST")
-            val adapter = hdGalleryAdapterField.get(gallery) as? SpinnerAdapter
+            val adapter = hdGalleryAdapterField?.get(gallery)
             if (adapter is BaseAdapter) {
                 adapter.notifyDataSetChanged()
-            } else if (adapter != null) {
-                hdGallerySetAdapterMethod.invoke(gallery, adapter)
+            } else if (adapter is SpinnerAdapter) {
+                hdGallerySetAdapterMethod?.invoke(gallery, adapter)
             }
             view.invalidate()
         }.onFailure {
@@ -769,18 +818,29 @@ object CustomLocalFriendAvatars : ClickableFeature(), IContactInfoProvider, IRes
             type = Bitmap::class.java
             modifiers { !it.contains(Modifiers.FINAL) }
         }
-        hdGalleryThumbBitmapField = mutableBitmapFields[0].self
-        hdGalleryHdBitmapField = mutableBitmapFields[1].self
+        // 8.0.81 起多了一个「默认头像」Bitmap（getDefaultAvatarBitmap 读它）；页面展示用的是最后两个。
+        // 取最后两个既兼容 8.0.80（正好两个），也兼容 8.0.81（三个）。
+        require(mutableBitmapFields.size >= 2) {
+            "GetHdHeadImageGalleryView 只有 ${mutableBitmapFields.size} 个可写 Bitmap 字段"
+        }
+        hdGalleryThumbBitmapField = mutableBitmapFields[mutableBitmapFields.size - 2].self
+        hdGalleryHdBitmapField = mutableBitmapFields.last().self
         hdGalleryUsernameField = galleryClass.firstField {
             type = BString
             modifiers { !it.contains(Modifiers.FINAL) }
         }.self.makeAccessible()
         hdGalleryLoadedField = galleryClass.firstField { type = bool }.self.makeAccessible()
-        hdGalleryAdapterField = galleryClass.firstField { type { it isSubclassOf SpinnerAdapter::class } }.self.makeAccessible()
-        hdGallerySetAdapterMethod = galleryClass.firstMethod {
+        // 8.0.81 的适配器是 BaseAdapter（qe4/b），类里也没有 setAdapter 声明（在父类 Gallery 上）。
+        // 这两项取不到只跳过「刷新适配器」，不能让整个反射抛 NoSuchElementException。
+        hdGalleryAdapterField = galleryClass.firstFieldOrNull {
+            type { it isSubclassOf BaseAdapter::class }
+        }?.self?.makeAccessible() ?: galleryClass.firstFieldOrNull {
+            type { it isSubclassOf SpinnerAdapter::class }
+        }?.self?.makeAccessible()
+        hdGallerySetAdapterMethod = galleryClass.firstMethodOrNull {
             name = "setAdapter"
             parameters(SpinnerAdapter::class)
-        }.self.makeAccessible()
+        }?.self?.makeAccessible()
     }
 
     private fun loadAvatarMap(): Map<String, String> {

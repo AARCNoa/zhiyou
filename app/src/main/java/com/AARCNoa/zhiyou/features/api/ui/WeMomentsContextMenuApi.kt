@@ -15,6 +15,7 @@ import com.AARCNoa.zhiyou.features.core.ApiFeature
 import com.AARCNoa.zhiyou.features.core.Feature
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.reflection.BString
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.math.BigInteger
 
@@ -25,6 +26,18 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
 
     /** 朋友圈单条动态的存储对象；不混淆，可直接按类名找。 */
     private const val SNS_INFO_CLASS = "com.tencent.mm.plugin.sns.storage.SnsInfo"
+
+    /**
+     * 8.0.81 锚点漂移：旧的「三串 AND」点击锚点与 Improve `register$2` 都不再命中，
+     * 已由 [methodTimeLineOnItemSelected] / [methodImproveOnItemSelectedRegister4] 覆盖；
+     * 旧委托保留给 8.0.80 兜底，解析不到属预期，不算待适配。
+     */
+    override val supersededAnchors: Map<String, String> = mapOf(
+        "WeMomentsContextMenuApi:methodOnItemSelected" to
+                "8.0.81 把三串拆到 listener.c.onMMMenuItemSelected 与 listener.c.r(Context)，由 methodTimeLineOnItemSelected 覆盖",
+        "WeMomentsContextMenuApi:methodImproveOnItemSelectedRegister2" to
+                "8.0.81 的 register$2 变为长按回调（onLongClick），菜单回调由 methodImproveOnItemSelectedRegister4 覆盖",
+    )
 
     fun interface IMenuItemsProvider {
         fun getMenuItems(): List<MenuItem>
@@ -89,6 +102,12 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
         }
     }
 
+    /**
+     * 8.0.80 及更早版本的点击锚点：三串 AND + listener 包。
+     *
+     * 8.0.81 把另两串抽到了 `listener.c.r(Context)`，方法级 AND 下 0 命中；保留作老版本兜底，
+     * 新路径见 [methodTimeLineOnItemSelected]。
+     */
     private val methodOnItemSelected by dexMethod(allowFailure = true) {
         searchPackages("com.tencent.mm.plugin.sns.ui.listener")
         matcher {
@@ -99,7 +118,25 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             )
         }
     }
+
+    /**
+     * 8.0.81 点击锚点：`listener.c.onMMMenuItemSelected(MenuItem,int)`。
+     *
+     * 三串被拆散后改用「方法名 + 签名 + 单串」定位（不再限制包名，实现类可能被 R8 换包）；
+     * 8.0.81 实测全 APK 唯一命中 `listener.c.onMMMenuItemSelected`。
+     */
+    private val methodTimeLineOnItemSelected by dexMethod(allowFailure = true) {
+        matcher {
+            name = "onMMMenuItemSelected"
+            paramTypes("android.view.MenuItem", "int")
+            returnType(Void.TYPE)
+            usingStrings("delete comment fail!!! snsInfo is null")
+        }
+    }
+
     private val methodImproveOnItemSelectedRegister2 by dexMethod(allowFailure = true) {
+        // 8.0.80 兜底：8.0.81 起 BaseImproveClick$register$2 变成长按 lambda（gp4.d.onLongClick(View)Z），
+        // 本锚点 0 命中；菜单回调改由 methodImproveOnItemSelectedRegister4 覆盖。
         // 8.0.80 适配：这三个 click 实现类已被 R8 混淆进 zk4 包（原包名只留在字符串常量里），
         // searchPackages 会把它们全部过滤掉。现在靠「register lambda 类名串（全 APK 唯一）
         // + onMMMenuItemSelected 串 + (MenuItem,int)->void 签名」定位，不再限制包名。
@@ -127,6 +164,21 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             )
         }
     }
+
+    private val methodImproveOnItemSelectedRegister4 by dexMethod(allowFailure = true) {
+        // 8.0.81 适配：主弹窗菜单回调从 register$2 换到 register$4（8.0.81 实测唯一命中
+        // gp4.f.onMMMenuItemSelected）；register$2 已变成长按回调，旧锚点保留给 8.0.80 兜底。
+        matcher {
+            paramCount(2)
+            paramTypes("android.view.MenuItem", "int")
+            returnType(Void.TYPE)
+            usingStrings(
+                "onMMMenuItemSelected",
+                "com.tencent.mm.plugin.sns.ui.improve.item.click.BaseImproveClick${'$'}register${'$'}4"
+            )
+        }
+    }
+
     private val methodImproveMultiPhotoOnItemSelected by dexMethod(allowFailure = true) {
         // 8.0.80 适配：这三个 click 实现类已被 R8 混淆进 zk4 包（原包名只留在字符串常量里），
         // searchPackages 会把它们全部过滤掉。现在靠「register lambda 类名串（全 APK 唯一）
@@ -168,14 +220,7 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
 
     override fun onEnable() {
         hookCreateMenuAnchors()
-
-        methodOnItemSelected.hookAfter {
-            handleSelectMenu(this)
-        }
-
-        hookOptionalImproveSelect(methodImproveOnItemSelectedRegister2, "register2")
-        hookOptionalImproveSelect(methodImproveOnItemSelectedRegister3, "register3")
-        hookOptionalImproveSelect(methodImproveMultiPhotoOnItemSelected, "multiPhoto")
+        hookSelectAnchors()
     }
 
     /**
@@ -183,14 +228,31 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
      *
      * 两个锚点都可能不存在（不同微信版本），失败只记日志，绝不让整个 API Feature 启动失败。
      * 新锚点可能命中主页/Improve 多份实现，candidateMethods() 全部挂上。
+     *
+     * 8.0.81 实测两个锚点命中**同一个** `listener.h1.onCreateContextMenu`，这里按解析出的
+     * [Method] 去重，避免 handleCreateMenu 一次弹菜单跑两遍；旧版本两个锚点各自命中时仍都挂上。
      */
     private fun hookCreateMenuAnchors() {
+        val hooked = mutableSetOf<Method>()
+
+        fun hookOnce(method: Method, label: String) {
+            if (!hooked.add(method)) {
+                WeLogger.d(
+                    TAG,
+                    "菜单创建锚点重合，跳过重复 hook（$label → ${method.declaringClass.name}.${method.name}）"
+                )
+                return
+            }
+            method.hookAfter { handleCreateMenu(this) }
+            WeLogger.d(TAG, "hooked create-menu anchor $label -> ${method.declaringClass.name}.${method.name}")
+        }
+
         runCatching {
             if (!methodOnCreateContextMenu.isPlaceholder) {
                 val methods = methodOnCreateContextMenu.candidateMethods()
                     .ifEmpty { listOf(methodOnCreateContextMenu.method) }
                 methods.forEach { method ->
-                    method.hookAfter { handleCreateMenu(this) }
+                    hookOnce(method, "TimelineOnCreateContextMenu")
                 }
                 WeLogger.i(TAG, "hooked TimelineOnCreateContextMenu anchor, methods=${methods.size}")
             } else {
@@ -200,20 +262,56 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             WeLogger.w(TAG, "hook TimelineOnCreateContextMenu failed", it)
         }
 
-        // 老版本兜底：DexMethodDelegate.hookAfter 会自动跳过占位符。
-        methodOnCreateMenu.hookAfter {
-            handleCreateMenu(this)
+        // 老版本兜底：解析不到就跳过；与新锚点命中同一方法时由 hookOnce 去重。
+        runCatching {
+            if (!methodOnCreateMenu.isPlaceholder) {
+                hookOnce(methodOnCreateMenu.method, "onMMCreateContextMenu")
+            } else {
+                WeLogger.d(TAG, "onMMCreateContextMenu legacy anchor unavailable")
+            }
+        }.onFailure {
+            WeLogger.w(TAG, "hook onMMCreateContextMenu failed", it)
         }
     }
 
-    private fun hookOptionalImproveSelect(target: DexMethodDelegate, label: String) {
+    /**
+     * 菜单点击锚点。
+     *
+     * 8.0.81 起旧的三串 [methodOnItemSelected] 0 命中，主点击回调改由
+     * [methodTimeLineOnItemSelected]（`listener.c.onMMMenuItemSelected`）覆盖，Improve 主弹窗回调
+     * 由 [methodImproveOnItemSelectedRegister4] 覆盖；旧委托保留给 8.0.80 兜底。
+     * 新旧锚点可能解析到同一个方法（如 8.0.80 的 listener.c），按 [Method] 去重只挂一次；
+     * Improve 外层 lambda 与 listener.c 是不同方法，都会挂上，重复调用由 handleSelectMenu 的防抖拦下。
+     */
+    private fun hookSelectAnchors() {
+        val hooked = mutableSetOf<Method>()
+        hookSelectOnce(methodOnItemSelected, "methodOnItemSelected", hooked)
+        hookSelectOnce(methodTimeLineOnItemSelected, "TimeLineOnItemSelected", hooked)
+        hookSelectOnce(methodImproveOnItemSelectedRegister2, "register2", hooked)
+        hookSelectOnce(methodImproveOnItemSelectedRegister3, "register3", hooked)
+        hookSelectOnce(methodImproveOnItemSelectedRegister4, "register4", hooked)
+        hookSelectOnce(methodImproveMultiPhotoOnItemSelected, "multiPhoto", hooked)
+    }
+
+    /** 挂一个菜单点击锚点：未解析（占位符）跳过，异常只记日志；同一个 [Method] 只挂一次。 */
+    private fun hookSelectOnce(target: DexMethodDelegate, label: String, hooked: MutableSet<Method>) {
         runCatching {
-            if (target.isPlaceholder) return
-            target.method.hookAfter {
-                handleSelectMenu(this)
+            if (target.isPlaceholder) {
+                WeLogger.d(TAG, "菜单点击锚点未解析，跳过（$label）")
+                return
             }
+            val method = target.method
+            if (!hooked.add(method)) {
+                WeLogger.d(
+                    TAG,
+                    "菜单点击锚点重合，跳过重复 hook（$label → ${method.declaringClass.name}.${method.name}）"
+                )
+                return
+            }
+            method.hookAfter { handleSelectMenu(this) }
+            WeLogger.d(TAG, "hooked menu-select anchor $label -> ${method.declaringClass.name}.${method.name}")
         }.onFailure {
-            WeLogger.w(TAG, "Improve Moments menu item selected hook unavailable ($label): ${it.message}")
+            WeLogger.w(TAG, "Moments menu item selected hook unavailable ($label): ${it.message}")
         }
     }
 
@@ -308,7 +406,7 @@ object WeMomentsContextMenuApi : ApiFeature(), IResolveDex {
             same
         }
         if (duplicate) {
-            WeLogger.w(TAG, "skip duplicate moments menu click id=$clickedId within ${MENU_CLICK_DEBOUNCE_MS}ms")
+            WeLogger.d(TAG, "skip duplicate moments menu click id=$clickedId within ${MENU_CLICK_DEBOUNCE_MS}ms")
             if (param.method is java.lang.reflect.Method) {
                 val returnType = (param.method as java.lang.reflect.Method).returnType
                 if (returnType == Void.TYPE) param.result = null

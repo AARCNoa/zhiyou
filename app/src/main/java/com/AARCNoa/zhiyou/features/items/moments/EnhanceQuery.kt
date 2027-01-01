@@ -68,6 +68,7 @@ import com.AARCNoa.zhiyou.ui.content.TextButton
 import com.AARCNoa.zhiyou.ui.style.WxPalette
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import dev.ujhhgtg.reflekt.reflekt
 import dev.ujhhgtg.reflekt.utils.toClassOrNull
 import java.io.File
@@ -521,14 +522,10 @@ object EnhanceQuery : SwitchFeature(), WeDatabaseListenerApi.IQueryListener, Ove
         }
     }
 
-    /** 设置页可能开在模块应用里，路径统一显示微信宿主的缓存目录。 */
-    private fun mediaCachePathForDisplay(context: Context): String {
-        val hostBase = runCatching {
-            context.createPackageContext("com.tencent.mm", 0).externalCacheDir
-        }.getOrNull()
-        val base = hostBase ?: context.externalCacheDir ?: context.cacheDir
-        return File(base, "wxastore/media").absolutePath
-    }
+    /** 缓存目录由 [KnownPaths] 统一解析（设置页运行在微信进程，显示的就是宿主的真实路径）。 */
+    @Suppress("UNUSED_PARAMETER")
+    private fun mediaCachePathForDisplay(context: Context): String =
+        KnownPaths.cacheMediaMomentsDir.toString()
 
     private fun startCacheAllIfNeeded(context: Context) {
         if (!WePrefs.getBoolOrDef(PREF_CACHE_ALL_MEDIA, true)) return

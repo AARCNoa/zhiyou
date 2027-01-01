@@ -9,7 +9,6 @@ import com.AARCNoa.zhiyou.dexkit.cache.DexCacheManager
 import com.AARCNoa.zhiyou.features.core.FeaturesLoader
 import com.AARCNoa.zhiyou.loader.utils.ActivityProxy
 import com.AARCNoa.zhiyou.loader.utils.ParcelableFixer
-import com.AARCNoa.zhiyou.utils.HostFramework
 import com.AARCNoa.zhiyou.utils.HostInfo
 import com.AARCNoa.zhiyou.utils.RuntimeConfig
 import com.AARCNoa.zhiyou.utils.TargetProcesses
@@ -49,7 +48,7 @@ object WeLauncher {
                 if (TargetProcesses.isInMain) {
                     runCatching { com.AARCNoa.zhiyou.ai.AiProfileInitializer.recoverInterrupted() }
                 }
-            }, "exit-reason").apply { isDaemon = true }.start()
+            }, "mm-exit-info").apply { isDaemon = true }.start()
         }
 
         ParcelableFixer.init()
@@ -58,12 +57,14 @@ object WeLauncher {
         // 以及 xml 选择器里引用的子资源都算），这里只对这两类降级，详见 ResourceFallbackGuard 注释。
         com.AARCNoa.zhiyou.utils.fix.ResourceFallbackGuard.install()
 
-        // 每个进程只留这一条启动横幅：框架版本、崩溃拦截、资源兜底的实际状态都在这里。
+        // 每个进程只留这一条启动横幅：崩溃拦截、资源兜底的实际状态都在这里。
         // 以前框架识别 / native handler / svg 兜底各打一条「成功」，每次进程启动固定刷 3 行，
         // 而小程序每次冷启都是新进程，一天下来光这几行就上百条。
+        // 注意：横幅会写进 wxastore/logs 文件，**不能**带框架品牌（HostFramework.display()
+        // 里的 LSPosed/LSPatch/… 会把框架身份留在盘上；框架信息只在 UI 的「激活框架」里展示）。
         WeLogger.i(
             TAG,
-            "模块已就绪：${TargetProcesses.currentName} · ${HostFramework.display()} · " +
+            "模块已就绪：${TargetProcesses.currentName} · " +
                 "native=${if (NativeCrashHandler.isInstalled) "ok" else "no"} " +
                 "svg=${if (com.AARCNoa.zhiyou.utils.fix.ResourceFallbackGuard.isInstalled) "ok" else "no"}",
         )

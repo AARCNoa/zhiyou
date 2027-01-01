@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Parcelable
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.clickable
 import com.AARCNoa.zhiyou.ui.utils.ListItem
@@ -30,6 +31,16 @@ import java.util.concurrent.ConcurrentHashMap
 @Feature(name = "虚拟定位", categories = ["系统与隐私"], description = "预设定微信获取到的经纬度")
 object FakeLocation : ClickableFeature(), IResolveDex {
 
+    /**
+     * 8.0.81 锚点漂移：DefaultTencentLocationManager 不再有 onLocationChanged 实例方法，
+     * 回调体改成静态合成方法 `a(xf.j, TencentLocation, int, String, xf.i)`（xf.b / xf.i 都转发到这里）。
+     * 旧委托保留给 8.0.80 兜底，新路径见 [methodDefaultManager811]。
+     */
+    override val supersededAnchors: Map<String, String> = mapOf(
+        "FakeLocation:methodDefaultManager" to
+                "8.0.81 的 DefaultTencentLocationManager 回调体改为静态合成方法 a(xf.j,...)，由 methodDefaultManager811 覆盖",
+    )
+
     private val methodListener by dexMethod {
         matcher {
             name = "onLocationChanged"
@@ -46,6 +57,17 @@ object FakeLocation : ClickableFeature(), IResolveDex {
         matcher {
             name = "onLocationChanged"
             usingEqStrings("MicroMsg.DefaultTencentLocationManager", "[mlocationListener]error:%d, reason:%s")
+        }
+    }
+
+    // 8.0.81 适配：两个日志串只在这个静态合成方法里同时出现，全 APK 唯一命中 Lxf/j;->a(...)。
+    // 不再限制方法名/签名，避免再因 onLocationChanged 被拆走而失效；旧委托保留给 8.0.80。
+    private val methodDefaultManager811 by dexMethod(allowFailure = true) {
+        matcher {
+            usingEqStrings(
+                "MicroMsg.DefaultTencentLocationManager",
+                "[mlocationListener]error:%d, reason:%s"
+            )
         }
     }
 
@@ -69,10 +91,36 @@ object FakeLocation : ClickableFeature(), IResolveDex {
     @Volatile
     private var wechatPickerHooked = false
 
+    /** mock_location 伪装 hook 是否已装（装一次，生效跟随 [effectiveEnabled]）。 */
+    @Volatile
+    private var mockLocationHooked = false
+
     override fun onEnable() {
-        listOf(methodListener, methodListenerWgs84, methodDefaultManager).forEach {
-            it.hookBefore {
-                val tencentLocation = args[0]
+        installMockLocationSpoof()
+        // 新旧锚点可能指向同一个方法（如 8.0.80 上 methodDefaultManager811 也会命中旧 onLocationChanged），
+        // 按 Method 去重，避免同一回调挂两次。
+        val hookedLocationCallbacks = mutableSetOf<java.lang.reflect.Method>()
+        listOf(methodListener, methodListenerWgs84).forEach { delegate ->
+            if (delegate.isPlaceholder) return@forEach
+            val target = runCatching { delegate.method }.getOrNull() ?: return@forEach
+            if (!hookedLocationCallbacks.add(target)) return@forEach
+            target.hookBefore {
+                hookTencentLocation(args[0])
+            }
+        }
+        listOf(methodDefaultManager, methodDefaultManager811).forEach { delegate ->
+            if (delegate.isPlaceholder) return@forEach
+            val target = runCatching { delegate.method }.getOrNull() ?: return@forEach
+            if (!hookedLocationCallbacks.add(target)) return@forEach
+            target.hookBefore {
+                // 8.0.81 的回调体是静态合成方法，TencentLocation 在 args[1]（args[0] 是 manager）；
+                // 旧版是实例方法 onLocationChanged(TencentLocation,...)，在 args[0]。
+                // 按「带 getLatitude() 的参数」挑，两种形状都兼容；取不到时保持旧行为。
+                val tencentLocation = args.firstOrNull { arg ->
+                    arg != null && runCatching {
+                        arg.javaClass.methods.any { it.name == "getLatitude" && it.parameterCount == 0 }
+                    }.getOrDefault(false)
+                } ?: args[0]
                 hookTencentLocation(tencentLocation)
             }
         }
@@ -82,6 +130,37 @@ object FakeLocation : ClickableFeature(), IResolveDex {
         hookedLocationClasses.clear()
         pendingWeChatPicker = false
         wechatPickerHooked = false
+    }
+
+    /**
+     * 开启虚拟定位时把 `Settings.Secure.mock_location` 压成 0，防止「系统模拟定位」标记
+     * 泄漏虚拟定位事实（原「环境伪装」的 mock_location 项并入本功能：开关跟随虚拟定位）。
+     * hook 装一次不卸载，生效与否由 [effectiveEnabled] 控制；返回 int 时才改写。
+     */
+    private fun installMockLocationSpoof() {
+        if (mockLocationHooked) return
+        runCatching {
+            Settings.Secure::class.reflekt()
+                .firstMethod {
+                    name = "getInt"
+                    parameterCount = 3
+                }.hookBefore {
+                    try {
+                        val name = args[1] as? String? ?: return@hookBefore
+                        if (name == "mock_location" &&
+                            effectiveEnabled &&
+                            method is java.lang.reflect.Method &&
+                            (method as java.lang.reflect.Method).returnType == Int::class.javaPrimitiveType
+                        ) {
+                            result = 0
+                        }
+                    } catch (e: Throwable) {
+                        // 单条 hook 异常不阻断微信主线程
+                    }
+                }
+            mockLocationHooked = true
+            WeLogger.d(TAG, "hooked Settings.Secure.getInt -> mock_location follows fake-location switch")
+        }.onFailure { WeLogger.w(TAG, "mock_location 伪装安装失败", it) }
     }
 
     override fun onClick(context: ComponentActivity) {

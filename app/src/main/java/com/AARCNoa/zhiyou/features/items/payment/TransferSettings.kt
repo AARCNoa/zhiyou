@@ -37,12 +37,12 @@ import com.AARCNoa.zhiyou.ui.content.m3.SegmentedColumn
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import kotlinx.serialization.Serializable
 import java.math.BigDecimal
 import java.math.RoundingMode
-import kotlin.io.path.div
 import kotlin.random.Random
 
 internal object TransferSettings {
@@ -150,7 +150,7 @@ internal object TransferSettings {
 
     private val store by lazy {
         AtomicJsonConfigStore(
-            file = KnownPaths.moduleData / "auto_accept_transfer_settings.json",
+            file = KnownPaths.dataFile(DataIds.AUTO_ACCEPT_TRANSFER_SETTINGS),
             serializer = StoredConfig.serializer(),
             tag = TAG,
             initialValue = ::migrateLegacyConfig

@@ -32,6 +32,7 @@ import com.AARCNoa.zhiyou.ui.utils.ShowComposeDialogScope
 import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.currentWxId
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.strings.isGroupChatWxId
 import kotlinx.coroutines.CoroutineScope
@@ -42,7 +43,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -66,7 +66,7 @@ object BruteForceGroupMemberRealNamesFirstChar : SwitchFeature(),
 
     // ── Result cache ──────────────────────────────────────────────────────────
 
-    private val cacheFile by lazy { KnownPaths.moduleData / "real_names_first_char.json" }
+    private val cacheFile by lazy { KnownPaths.dataFile(DataIds.REAL_NAMES_FIRST_CHAR) }
 
     /**
      * wxId → confirmed real-name first char. Only hits are stored.
@@ -99,7 +99,7 @@ object BruteForceGroupMemberRealNamesFirstChar : SwitchFeature(),
      * Entries are written when a rate-limit retcode is encountered, and cleared on a confirmed
      * hit, manual cancellation, or loop exhaustion so stale progress never blocks a fresh run.
      */
-    private val progressFile by lazy { KnownPaths.moduleData / "real_names_first_char_progress.json" }
+    private val progressFile by lazy { KnownPaths.dataFile(DataIds.REAL_NAMES_FIRST_CHAR_PROGRESS) }
     private val savedProgress = ConcurrentHashMap<String, Int>()
 
     private fun loadProgress() {

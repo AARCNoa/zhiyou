@@ -47,6 +47,8 @@ object StartupAgent {
         // MMKV 就绪后才能写偏好：把「哪个框架 + 哪套 API 加载了模块」记进跨进程缓存，
         // 微信内的设置页靠它显示「激活框架」。
         HostFramework.recordAtLoad(loaderService.entryPointName, StartupInfo.entryApi)
+        runCatching { com.AARCNoa.zhiyou.utils.PrefsMaintenance.run() }
+            .onFailure { WeLogger.w(TAG, "prefs maintenance failed", it) }
         WeLauncher.init(application)
 
         runCatching {

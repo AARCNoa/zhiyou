@@ -47,6 +47,7 @@ import com.AARCNoa.zhiyou.ui.utils.showComposeDialog
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.android.copyToClipboard
 import com.AARCNoa.zhiyou.utils.android.showToast
+import com.AARCNoa.zhiyou.utils.fs.DataIds
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.reflection.DexKit
 import com.AARCNoa.zhiyou.utils.serialization.DefaultJson
@@ -55,7 +56,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import org.luckypray.dexkit.query.matchers.ClassMatcher
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.io.path.div
 import kotlin.io.path.exists
 import kotlin.io.path.readText
 import kotlin.io.path.writeText
@@ -78,7 +78,7 @@ import java.lang.reflect.Modifier as JavaModifier
 @Feature(name = "灰度测试管理器", categories = ["系统与隐私"], description = "覆盖微信灰度测试 (Feature Flag) 的值")
 object FeatureFlagManager : ClickableFeature(), IResolveDex {
 
-    private val overridesFile by lazy { KnownPaths.moduleData / "feature_flag_overrides.json" }
+    private val overridesFile by lazy { KnownPaths.dataFile(DataIds.FEATURE_FLAG_OVERRIDES) }
 
     /**
      * Base class for all feature flags: [ly4.e] (verified from WeChat 8.0.69).
@@ -594,4 +594,3 @@ object FeatureFlagManager : ClickableFeature(), IResolveDex {
         )
     }
 }
-

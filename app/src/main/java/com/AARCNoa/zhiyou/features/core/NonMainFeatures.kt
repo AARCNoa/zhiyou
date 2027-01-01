@@ -7,6 +7,7 @@ import com.AARCNoa.zhiyou.features.items.miniapps.ErudaConsole
 import com.AARCNoa.zhiyou.features.items.miniapps.SkipRewardedAds
 import com.AARCNoa.zhiyou.features.items.miniapps.SkipSplash
 import com.AARCNoa.zhiyou.features.items.payment.FingerprintPay
+import com.AARCNoa.zhiyou.features.items.system.AntiDetectionGuard
 import com.AARCNoa.zhiyou.features.items.system.RiskScannerRootSpoof
 
 /**
@@ -31,6 +32,7 @@ internal object NonMainFeatures {
             SkipRewardedAds::class.java,
             SkipSplash::class.java,
             FingerprintPay::class.java,
+            AntiDetectionGuard::class.java,
             RiskScannerRootSpoof::class.java,
         )
     }
@@ -40,7 +42,7 @@ internal object NonMainFeatures {
      *
      * [BaseFeature.name] / [BaseFeature.categories] 平时是由构建期生成的 FeaturesProvider 在构造时赋值的；
      * 非主进程刻意不读那个列表，所以必须在这里显式补一份，否则：
-     *   - `name` 为空 → 缓存路径退化成 `dex_cache/.json`，描述符还原必然失败；
+     *   - `name` 为空 → 缓存路径退化成 `cache/dex/<empty-id>.json`，描述符还原必然失败；
      *   - `name` 为空 → 偏好键也是空串，功能永远读不到自己的开关。
      */
     private fun <T : BaseFeature> T.meta(name: String, categories: List<String>): T = apply {
@@ -70,8 +72,11 @@ internal object NonMainFeatures {
                 FingerprintPay.meta("指纹支付", listOf("红包与支付")),
             )
 
-            // RiskScannerReqBufferService 在 :hotpot.. 进程执行 Java 侧 Root 检测并上报。
+            // RiskScannerReqBufferService / NormsgDataService 在 :hotpot.. 进程执行：
+            // - 统一防检测：补上 Java 出口（Info.q/a/p/o）；native/Tinker 子层只在主进程拉起；
+            // - RiskScanner：Java 侧 Root 检测上报（默认开启，见 FeatureMeta.DEFAULT_ENABLED）。
             com.AARCNoa.zhiyou.utils.TargetProcesses.PROC_HOTPOT -> listOf(
+                AntiDetectionGuard.meta("统一防检测", listOf("系统与隐私")),
                 RiskScannerRootSpoof.meta("风险扫描 Root 伪装", listOf("系统与隐私")),
             )
 

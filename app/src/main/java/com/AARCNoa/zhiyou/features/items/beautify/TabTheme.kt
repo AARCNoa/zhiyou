@@ -92,7 +92,7 @@ object TabTheme : ClickableFeature() {
 
     private const val TAG = "TabTheme"
 
-    private val themesDir by lazy { (KnownPaths.moduleData / "tab_themes").createDirsSafe() }
+    private val themesDir by lazy { KnownPaths.tabThemesDir }
     private val currentThemeDir by lazy { (themesDir / "current").createDirsSafe() }
 
     private var opacity by prefOption("tab_theme_opacity", 0.15f)

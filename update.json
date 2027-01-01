@@ -1,23 +1,23 @@
 {
-  "versionCode": 7,
-  "versionName": "1.4.2",
-  "publishedAt": "2026-12-16T17:34:03Z",
-  "changelog": "【新增】\n· 主题工坊：最近页增加半透明灰色底衬，展开/收起平滑过渡\n· 四 Tab 主题背景：复用主题背景引擎，选图与切换主题后即时生效\n· 朋友圈：可隐藏自己动态时间旁的「分组」双人图标（保留删除按钮）\n\n【修复】\n· 修复锁屏进入聊天时消息整页空白\n· 修复朋友圈菜单/转发偶发执行两次\n\n【优化】\n· 切页面、从朋友圈返回不再闪原版画面，返回更流畅",
+  "versionCode": 8,
+  "versionName": "1.5.0",
+  "publishedAt": "2027-01-01T03:13:50Z",
+  "changelog": "【新增】\n· 适配微信 8.0.81：全部功能已适配新版本\n\n【修复】\n· 修复朋友圈一键转发偶发发送两次\n· 修复收藏语音转发提示「未缓存」\n· 修复从通知进入聊天时整页空白\n· 修复 1.4 旧版本在微信 8.0.81 上的启动崩溃\n\n【调整】\n· 「环境伪装」并入统一防检测：ADB 与开发者选项伪装默认常开，无需手动开启；位置相关伪装并入「虚拟定位」（跟随虚拟定位开关）\n· 统一防检测增强：覆盖更完整的读取路径，模块痕迹进一步收敛\n· 模块数据目录重新归类整理，历史数据自动迁移，无需手动操作",
   "assets": [
     {
       "flavor": "legacy",
       "abi": "arm64-v8a",
       "urls": [
-        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-arm64-v8a-release.apk",
-        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-arm64-v8a-release.apk"
+        "https://github.com/AARCNoa/zhiyou/releases/download/v1.5.0/app-legacy-arm64-v8a-release.apk",
+        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.5.0/app-legacy-arm64-v8a-release.apk"
       ]
     },
     {
       "flavor": "legacy",
       "abi": "armeabi-v7a",
       "urls": [
-        "https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-armeabi-v7a-release.apk",
-        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.4.2/app-legacy-armeabi-v7a-release.apk"
+        "https://github.com/AARCNoa/zhiyou/releases/download/v1.5.0/app-legacy-armeabi-v7a-release.apk",
+        "https://gh-proxy.com/https://github.com/AARCNoa/zhiyou/releases/download/v1.5.0/app-legacy-armeabi-v7a-release.apk"
       ]
     }
   ]

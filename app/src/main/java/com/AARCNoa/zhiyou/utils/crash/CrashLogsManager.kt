@@ -1,5 +1,6 @@
 package com.AARCNoa.zhiyou.utils.crash
 
+import com.AARCNoa.zhiyou.utils.LogSanitizer
 import com.AARCNoa.zhiyou.utils.WeLogger
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import java.io.IOException
@@ -48,7 +49,10 @@ object CrashLogsManager {
             val fileName = CRASH_LOGS_PREFIX + sdf.format(Date()) + CRASH_LOG_SUFFIX
             val logFile = crashLogsDir / fileName
 
-            logFile.writeText(crashInfo)
+            // 崩溃报告同样落盘脱敏：异常堆栈里的模块包名/功能类名、Module Information 里的
+            // 框架品牌、线程名等，统一走和运行日志一致的 LogSanitizer。日志页读到的就是脱敏后的内容。
+            val sanitized = runCatching { LogSanitizer.sanitize(crashInfo) }.getOrDefault(crashInfo)
+            logFile.writeText(sanitized)
             WeLogger.i(TAG, "crash log saved: ${logFile.absolutePathString()}")
 
             if (isJavaCrash) setPendingJavaCrashFlag(logFile.name)

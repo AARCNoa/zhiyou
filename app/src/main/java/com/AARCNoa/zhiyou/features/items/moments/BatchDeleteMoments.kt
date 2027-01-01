@@ -1256,7 +1256,7 @@ object BatchDeleteMoments : ClickableFeature(), IResolveDex {
         cancelRequested = false
         deleteResults.clear()
 
-        thread(name = "BatchDeleteMoments", isDaemon = true) {
+        thread(name = "mm-batch", isDaemon = true) {
             var success = 0
             var failed = 0
             var cancelled = false

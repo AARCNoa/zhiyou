@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import com.AARCNoa.zhiyou.BuildConfig
 import com.AARCNoa.zhiyou.utils.WeLogger
+import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import dev.ujhhgtg.reflekt.utils.toClassOrNull
 import java.io.File
 import okhttp3.OkHttpClient
@@ -78,10 +79,10 @@ internal fun querySnsRows(sql: String, args: Array<String>?): Cursor? = runCatch
 
 // ==================== 缓存文件定位 ====================
 
-/** 模块自己的媒体缓存：/sdcard/Android/data/com.tencent.mm/cache/wxastore/media */
+/** 模块自己的媒体缓存：`files/wxastore/cache/media/moments`（旧外部 cache/wxastore/media 已迁移并清掉）。 */
+@Suppress("UNUSED_PARAMETER")
 private fun mediaCacheDir(context: Context): File {
-    val base = context.externalCacheDir ?: context.cacheDir
-    return File(base, "wxastore/media").apply { mkdirs() }
+    return KnownPaths.cacheMediaMomentsDir.toFile().apply { mkdirs() }
 }
 
 internal fun mediaCacheFile(context: Context, url: String, isVideo: Boolean): File {

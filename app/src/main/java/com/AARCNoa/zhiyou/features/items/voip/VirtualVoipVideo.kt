@@ -51,7 +51,6 @@ import com.AARCNoa.zhiyou.utils.android.showToast
 import com.AARCNoa.zhiyou.utils.fs.KnownPaths
 import com.AARCNoa.zhiyou.utils.reflection.BInt
 import java.lang.ref.WeakReference
-import kotlin.io.path.div
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -64,7 +63,7 @@ object VirtualVoipVideo : ClickableFeature(), IResolveDex {
     private const val TAG = "VirtualVoipVideo"
 
     private val VIDEO_PATH by lazy {
-        KnownPaths.moduleData / "virtual_voip_video.mp4"
+        KnownPaths.virtualVoipVideoFile
     }
 
     private var sourceType by prefOption("virtual_voip_source_type", "file")
